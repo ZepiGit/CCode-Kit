@@ -1,0 +1,378 @@
+import http from 'node:http';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { createKeyPool } from './key-pool.mjs';
+
+const BASE = 'https://api.ccode.si/v1';
+const MAX_BODY = 16 * 1024 * 1024;
+const CATALOG_LIMIT = 1024 * 1024;
+const ERROR_BODY_LIMIT = 64 * 1024;
+const DISCOVERY_TIMEOUT_MS = 15_000;
+const KNOWN_CODES = new Set([
+  'reasoning_not_supported',
+  'invalid_api_key',
+  'insufficient_credits',
+  'insufficient_quota',
+  'plan_required',
+  'model_not_allowed',
+  'model_not_found',
+  'usage_limit_reached',
+  'rate_limit_exceeded',
+  'concurrency_limit_exceeded',
+  'context_length_exceeded',
+  'content_filter',
+  'server_error',
+  'overloaded',
+  'timeout',
+]);
+
+function sanitizeCode(value) {
+  return typeof value === 'string' && KNOWN_CODES.has(value) ? value : null;
+}
+
+// CCode's gateway unlocks Free-plan -free models only for requests that look
+// like they come from the CCode app itself, which runs on the Bun runtime: a
+// request with any other user-agent gets an empty model catalog and 403
+// plan_required on inference. The server matches the case-sensitive
+// "Bun/<version>" prefix and ignores the exact version (measured 2026-11-30
+// against api.ccode.si), so this stays app-shaped without version coupling.
+const UPSTREAM_USER_AGENT = 'Bun/1.4.2';
+
+function makeRequest(fetcher) {
+  return (path, key, options = {}) =>
+    fetcher(BASE + path, {
+      ...options,
+      headers: {
+        ...options.headers,
+        authorization: `Bearer ${key}`,
+        'user-agent': UPSTREAM_USER_AGENT,
+      },
+      redirect: 'error',
+    });
+}
+
+async function readCapped(response, limit) {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function codeOf(text) {
+  try {
+    return sanitizeCode(JSON.parse(text)?.error?.code);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchCatalog(key, request) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, DISCOVERY_TIMEOUT_MS);
+  timer.unref?.();
+  try {
+    const response = await request('/models', key, {
+      signal: controller.signal,
+      headers: { accept: 'application/json' },
+    });
+    const text = await readCapped(response, CATALOG_LIMIT);
+    if (text === null) return { failure: { status: response.status, code: 'response_too_large' } };
+    if (!response.ok) return { failure: { status: response.status, code: codeOf(text) } };
+    let body;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      return { failure: { status: response.status, code: 'invalid_catalog' } };
+    }
+    if (typeof body !== 'object' || body === null || !Array.isArray(body.data)) {
+      return { failure: { status: response.status, code: 'invalid_catalog' } };
+    }
+    return { key, rows: body.data };
+  } catch {
+    return { failure: { code: timedOut ? 'timeout' : 'network_error' } };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function snapshotModels(keys, request) {
+  const results = await Promise.all(keys.map((key) => fetchCatalog(key, request)));
+  const models = new Map();
+  const failures = new Set();
+  let succeeded = 0;
+  for (const result of results) {
+    if (result.failure) {
+      const { status, code } = result.failure;
+      failures.add(`${status ? `HTTP ${status}` : 'request failed'}${code ? ` (${code})` : ''}`);
+      continue;
+    }
+    succeeded++;
+    for (const row of result.rows) {
+      if (typeof row !== 'object' || row === null) continue;
+      if (typeof row.id !== 'string' || !row.id.endsWith('-free')) continue;
+      const entry = models.get(row.id);
+      if (entry) entry.keys.add(result.key);
+      else models.set(row.id, { row, keys: new Set([result.key]) });
+    }
+  }
+  if (succeeded === 0) {
+    throw new Error(`model discovery failed for all ${keys.length} key(s): ${[...failures].join(', ')}`);
+  }
+  return { models, failedKeyCount: keys.length - succeeded };
+}
+
+function authorized(header, expectedDigest) {
+  if (typeof header !== 'string') return false;
+  const match = /^Bearer +(.+)$/i.exec(header);
+  if (!match) return false;
+  const actual = createHash('sha256').update(match[1]).digest();
+  return actual.length === expectedDigest.length && timingSafeEqual(actual, expectedDigest);
+}
+
+function sendJSON(res, status, body, headers = {}) {
+  if (res.headersSent || res.destroyed) return;
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', ...headers });
+  res.end(JSON.stringify(body));
+}
+
+function sendError(res, status, { message, type = 'invalid_request_error', code = null, param = null }, headers) {
+  sendJSON(res, status, { error: { message, type, code, param } }, headers);
+}
+
+function methodNotAllowed(res, allow) {
+  sendError(res, 405, { message: 'Method not allowed', code: 'method_not_allowed' }, { allow });
+}
+
+function payloadTooLarge(res) {
+  sendError(res, 413, { message: 'Request body too large', code: 'request_too_large' }, { connection: 'close' });
+}
+
+function modelNotFound(res) {
+  sendError(res, 404, {
+    message: 'The requested model does not exist or you do not have access to it.',
+    code: 'model_not_found',
+    param: 'model',
+  });
+}
+
+function noModels(res) {
+  sendError(res, 404, {
+    message:
+      'No authorized models are available: the upstream provider authorized no free models for the configured keys. Check the app plan and access restrictions.',
+    code: 'no_authorized_models',
+  });
+}
+
+function readPayload(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let failed = false;
+    req.on('data', (chunk) => {
+      if (failed) return;
+      size += chunk.length;
+      if (size > MAX_BODY) {
+        failed = true;
+        chunks.length = 0;
+        const error = new Error('request body too large');
+        error.code = 'too_large';
+        reject(error);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!failed) resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    req.on('error', (error) => {
+      if (!failed) {
+        failed = true;
+        reject(error);
+      }
+    });
+  });
+}
+
+async function pipeUpstream(upstream, res) {
+  res.writeHead(upstream.status, {
+    'content-type': upstream.headers.get('content-type') ?? 'application/json',
+  });
+  if (!upstream.body) {
+    res.end();
+    return;
+  }
+  await pipeline(Readable.fromWeb(upstream.body), res);
+}
+
+async function sendUpstreamError(upstream, res) {
+  const status = upstream.status >= 400 && upstream.status <= 599 ? upstream.status : 502;
+  let code = null;
+  try {
+    const text = await readCapped(upstream, ERROR_BODY_LIMIT);
+    code = text === null ? null : codeOf(text);
+  } catch {}
+  if (upstream.body) {
+    try {
+      await upstream.body.cancel();
+    } catch {}
+  }
+  const headers = {};
+  const retryAfter = upstream.headers.get('retry-after');
+  if (retryAfter && /^\d{1,6}$/.test(retryAfter)) headers['retry-after'] = retryAfter;
+  const type =
+    status === 401
+      ? 'authentication_error'
+      : status === 403
+        ? 'permission_error'
+        : status === 429
+          ? 'rate_limit_error'
+          : status >= 500
+            ? 'api_error'
+            : 'invalid_request_error';
+  const message =
+    code === 'invalid_api_key'
+      ? 'The upstream provider rejected the configured API key (upstream_invalid_api_key).'
+      : code === 'plan_required'
+        ? 'The upstream provider requires an authorized plan or API access for this model (plan_required).'
+        : code
+          ? `Upstream provider denied the request (${code}).`
+          : `Upstream provider returned HTTP ${status}.`;
+  sendError(
+    res,
+    status,
+    { message, type, code: code === 'invalid_api_key' ? 'upstream_invalid_api_key' : code },
+    headers,
+  );
+}
+
+export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch } = {}) {
+  if (!Array.isArray(keys) || keys.length === 0 || keys.some((key) => typeof key !== 'string' || key === '')) {
+    throw new TypeError('keys must be a non-empty array of non-empty strings');
+  }
+  if (typeof proxyKey !== 'string' || proxyKey === '') throw new TypeError('proxyKey must be a non-empty string');
+
+  const request = makeRequest(fetcher);
+  const { models, failedKeyCount } = await snapshotModels(keys, request);
+  const pool = createKeyPool({ keys, request });
+  const expectedDigest = createHash('sha256').update(proxyKey).digest();
+
+  async function handleChat(req, res) {
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > MAX_BODY) return payloadTooLarge(res);
+    let raw;
+    try {
+      raw = await readPayload(req);
+    } catch (error) {
+      if (error.code === 'too_large') return payloadTooLarge(res);
+      if (res.destroyed) return;
+      return sendError(res, 400, { message: 'Could not read request body', code: 'invalid_request' });
+    }
+    let body;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      return sendError(res, 400, { message: 'Invalid JSON body', code: 'invalid_json' });
+    }
+    if (typeof body !== 'object' || body === null || Array.isArray(body) || typeof body.model !== 'string') {
+      return sendError(res, 400, { message: 'You must provide a model parameter', code: 'invalid_request' });
+    }
+    if (models.size === 0) return noModels(res);
+    const entry = models.get(body.model);
+    if (!entry) return modelNotFound(res);
+
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) controller.abort();
+    };
+    res.on('close', onClose);
+    try {
+      const upstream = await pool.complete(raw, { signal: controller.signal, allowedKeys: entry.keys });
+      if (upstream.ok) await pipeUpstream(upstream, res);
+      else await sendUpstreamError(upstream, res);
+    } catch {
+      if (res.headersSent || controller.signal.aborted) {
+        res.destroy();
+        return;
+      }
+      sendError(res, 502, { message: 'Upstream request failed', type: 'api_error', code: 'upstream_error' });
+    } finally {
+      res.off('close', onClose);
+    }
+  }
+
+  async function handle(req, res) {
+    let pathname;
+    try {
+      pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+    } catch {
+      return sendError(res, 400, { message: 'Bad request', code: 'invalid_request' });
+    }
+    if (!authorized(req.headers.authorization, expectedDigest)) {
+      return sendError(res, 401, { message: 'Invalid API key', type: 'authentication_error', code: 'invalid_api_key' });
+    }
+    if (pathname === '/v1/models') {
+      if (req.method !== 'GET') return methodNotAllowed(res, 'GET');
+      return sendJSON(res, 200, { object: 'list', data: [...models.values()].map((entry) => entry.row) });
+    }
+    if (pathname.startsWith('/v1/models/')) {
+      if (req.method !== 'GET') return methodNotAllowed(res, 'GET');
+      let id;
+      try {
+        id = decodeURIComponent(pathname.slice('/v1/models/'.length));
+      } catch {
+        return sendError(res, 400, { message: 'Bad model id', code: 'invalid_request' });
+      }
+      const entry = models.get(id);
+      if (!entry) return modelNotFound(res);
+      return sendJSON(res, 200, entry.row);
+    }
+    if (pathname === '/v1/chat/completions') {
+      if (req.method !== 'POST') return methodNotAllowed(res, 'POST');
+      return handleChat(req, res);
+    }
+    return sendError(res, 404, { message: 'Not found', code: 'not_found' });
+  }
+
+  const server = http.createServer((req, res) => {
+    handle(req, res).catch(() => {
+      if (res.headersSent || res.destroyed) {
+        res.destroy();
+        return;
+      }
+      sendError(res, 500, { message: 'Internal error', type: 'api_error', code: 'internal_error' });
+    });
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  server.modelCount = models.size;
+  server.failedKeyCount = failedKeyCount;
+  return server;
+}

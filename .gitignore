@@ -1,0 +1,3 @@
+.omp/
+node_modules/
+*.tgz

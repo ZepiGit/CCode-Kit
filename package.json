@@ -1,0 +1,20 @@
+{
+  "name": "ccode-kit",
+  "version": "0.1.0",
+  "description": "Local Chat Completions-compatible proxy for authorized CCode API keys",
+  "type": "module",
+  "bin": {
+    "cckit": "src/cli.mjs",
+    "ccode-kit": "src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/cli.test.mjs test/proxy.test.mjs test/key-pool.test.mjs"
+  },
+  "files": [
+    "src"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "license": "MIT"
+}
