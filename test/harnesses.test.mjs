@@ -51,7 +51,10 @@ async function put(file, text, mode = 0o644) {
 }
 
 const exists = (file) => stat(file).then(() => true, () => false);
-const modeOf = async (file) => (await stat(file)).mode & 0o777;
+// Windows has no POSIX permission bits to compare.
+const assertMode = async (file, mode, message) => {
+  if (process.platform !== 'win32') assert.equal((await stat(file)).mode & 0o777, mode, message);
+};
 const crlf = (text) => text.replace(/\n/g, '\r\n');
 
 // The original bytes must survive around one inserted span; returns that span.
@@ -428,7 +431,7 @@ test('fresh configs hold exactly the verified provider entry, the local key and 
   for (const { id } of HARNESSES) {
     const result = await kit.add(id, input());
     assert.deepEqual(result, { path: FILES[id](home), changed: true }, id);
-    assert.equal(await modeOf(result.path), 0o600, id);
+    await assertMode(result.path, 0o600, id);
     const text = await readFile(result.path, 'utf8');
     assert.ok(text.includes(KEY), id);
     if (id === 'opencode') assert.deepEqual(JSON.parse(text), { provider: { 'ccode-kit': OPENCODE_ENTRY } });
@@ -540,7 +543,7 @@ for (const eol of ['\n', '\r\n']) {
       assert.ok(inserted.includes(KEY), id);
       assert.ok(inserted.includes('glm-5.3-flash-free'), id);
       if (eol === '\r\n') assert.doesNotMatch(inserted, /(?<!\r)\n/, `${id} inserted bare LF`);
-      assert.equal(await modeOf(file), 0o644, id);
+      await assertMode(file, 0o644, id);
       assert.equal(await readFile(added.backup, 'utf8'), original, id);
 
       assert.deepEqual(await kit.add(id, input()), { path: file, changed: false }, id);
@@ -588,7 +591,7 @@ test('previous adapter entries refresh in place and remove restores the pre-kit 
     if (id === 'continue') assert.ok(updated.includes(CONTINUE_FILE.slice(CONTINUE_FILE.indexOf('  # >>>'))));
     if (id === 'goose') assert.deepEqual(JSON.parse(updated), GOOSE_FILE);
     assert.equal((await kit.add(id, input())).changed, false, id);
-    assert.equal(await modeOf(file), 0o640, id);
+    await assertMode(file, 0o640, id);
     assert.equal(await readFile(file + '.cckit-backup', 'utf8'), original, id);
     await kit.remove(id);
     assert.equal(await readFile(file, 'utf8'), original, id);
@@ -817,7 +820,7 @@ test('an existing empty config is backed up and its bytes come back on remove', 
     await put(file, ' \n', 0o640);
     const added = await kit.add(id, input());
     assert.deepEqual(added, { path: file, backup: `${file}.cckit-backup`, changed: true }, id);
-    assert.equal(await modeOf(file), 0o640, id);
+    await assertMode(file, 0o640, id);
     assert.equal(await readFile(added.backup, 'utf8'), ' \n', id);
     assert.equal((await kit.list()).find((h) => h.id === id).configured, true, id);
     assert.deepEqual(await kit.remove(id), { path: file, removed: true }, id);
@@ -896,7 +899,8 @@ test('legacy config files the assistant still reads block creating a new one', a
   assert.equal(await exists(FILES.continue(home)), false);
 });
 
-test('detection follows each assistant: PATH executables, config folders and files', async (t) => {
+// POSIX PATH rules (":" separators, the executable bit) cannot be acted out with Windows paths; the Windows rules have their own test below.
+test('detection follows each assistant: PATH executables, config folders and files', { skip: process.platform === 'win32' }, async (t) => {
   const home = await tempHome(t);
   const bin = path.join(home, 'bin');
   await put(path.join(bin, 'opencode'), '#!/bin/sh\n', 0o755);

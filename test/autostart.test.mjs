@@ -19,7 +19,9 @@ async function tempDir(t) {
 
 // Every platform's files, whatever their path style, land under one real temp directory.
 function virtualFs(root) {
-  const host = (file) => path.join(root, file.replace(/^([A-Za-z]):/, '$1').replaceAll('\\', '/'));
+  // Characters Windows does not allow in file names are spelled out, so the suite runs there too.
+  const host = (file) =>
+    path.join(root, file.replace(/^([A-Za-z]):/, '$1').replaceAll('\\', '/').replace(/[<>"|?*]/g, (char) => `%${char.charCodeAt(0).toString(16)}`));
   return {
     host,
     fs: {

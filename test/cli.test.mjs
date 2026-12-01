@@ -11,6 +11,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const cli = path.join(root, 'src', 'cli.mjs');
 const packageFile = path.join(root, 'package.json');
+// Windows has no POSIX permission bits to compare.
+const POSIX = process.platform !== 'win32';
 
 async function tempConfig(t) {
   const dir = await mkdtemp(path.join(tmpdir(), 'ccode-kit-cli-'));
@@ -45,7 +47,7 @@ test('package exposes both bin aliases on an executable entrypoint', async () =>
   assert.equal(pkg.bin.cckit, 'src/cli.mjs');
   assert.equal(pkg.bin['ccode-kit'], 'src/cli.mjs');
   assert.equal(pkg.engines.node, '>=24');
-  assert.ok((await stat(cli)).mode & 0o111, 'src/cli.mjs is executable');
+  if (POSIX) assert.ok((await stat(cli)).mode & 0o111, 'src/cli.mjs is executable');
 });
 
 test('bare start without keys fails before touching the proxy or a provider', async (t) => {
@@ -110,8 +112,10 @@ test('keys add --stdin persists privately, lists labels, and never prints the se
   assert.equal(state.keys.demo, secret);
   assert.match(state.proxyKey, /^cckit_[0-9a-f]{64}$/);
   assert.notEqual(state.proxyKey, secret);
-  assert.equal((await stat(statePath)).mode & 0o777, 0o600);
-  assert.equal((await stat(path.join(config, 'ccode-kit'))).mode & 0o777, 0o700);
+  if (POSIX) {
+    assert.equal((await stat(statePath)).mode & 0o777, 0o600);
+    assert.equal((await stat(path.join(config, 'ccode-kit'))).mode & 0o777, 0o700);
+  }
 
   const removed = await run(['keys', 'remove', 'demo'], { config });
   assert.equal(removed.code, 0, removed.stderr);
@@ -231,7 +235,7 @@ test('state falls back to ~/.config when XDG_CONFIG_HOME is empty', async (t) =>
 
   const result = await run(['keys', 'add', 'home', '--stdin'], {
     config: '',
-    env: { HOME: home },
+    env: { HOME: home, USERPROFILE: home },
     input: `${secret}\n`,
   });
   assert.equal(result.code, 0, result.stderr);
