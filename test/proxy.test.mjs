@@ -807,7 +807,7 @@ test('a refresh in which every key is rejected empties the catalog, answers 401 
   assert.equal(later.status, 401);
   assert.equal((await later.json()).error.code, 'upstream_invalid_api_key');
   assert.equal(proxy.chats.length, 0, 'no rejected key is asked');
-  assert.match(lines.at(-1), /\/chat\/completions: HTTP 401 from CCode for every stored key \(invalid_api_key\)$/);
+  assert.match(lines.at(-1), /\/chat\/completions: CCode refused every stored key; first refusal: HTTP 401 \(invalid_api_key\)$/);
 
   proxy.update(CATALOGS);
   proxy.advance(60_001);

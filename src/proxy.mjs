@@ -404,7 +404,7 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch,
         if (!refusal) return noModels(res);
         // The catalog is empty because the refresh took every refused key out: answer as CCode answered the first key,
         // an invalid key (401) or a missing plan (403), not as if the plan simply had no models.
-        report(`${path}: HTTP ${refusal.status} from CCode for every stored key${refusal.code ? ` (${refusal.code})` : ''}`);
+        report(`${path}: CCode refused every stored key; first refusal: HTTP ${refusal.status}${refusal.code ? ` (${refusal.code})` : ''}`);
         return sendUpstreamError(new Response(null, { status: refusal.status }), res, { error: { code: refusal.code } });
       }
       const entry = models.get(body.model);
