@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
-import { runSetup, waitForBackground, waitForProxy } from '../src/setup.mjs';
+import { portInUse, prepareBackground, runSetup, waitForBackground, waitForProxy } from '../src/setup.mjs';
 
 const PROXY_KEY = `cckit_${'a1'.repeat(32)}`;
 const MODELS = ['ccode-v4.1-flash-free', 'grok-4.7-fast-free', 'glm-5.3-flash-free'].map((id) => ({
@@ -97,6 +97,7 @@ function fakeAutostart({ supported = true, reason, enabled = false, port, enable
     calls,
     support: async () => (supported ? { supported: true } : { supported: false, reason }),
     status: async () => ({ enabled, running: enabled, port }),
+    async stop() { calls.push('stop'); },
     async enable(options) {
       calls.push(options);
       if (enableError) throw enableError;
@@ -139,6 +140,7 @@ async function run({
   interactive = false,
   env = {},
   ready = async () => true,
+  checkPort = async () => false,
 }) {
   const lines = [];
   const prompter = fakePrompter(script, { interactive });
@@ -152,6 +154,7 @@ async function run({
     autostart,
     harnesses,
     waitForProxy: ready,
+    checkPort,
     env,
   });
   return { code, lines, output: lines.join('\n'), prompter, state, proxy, autostart, harnesses };
@@ -312,7 +315,7 @@ test('answering no leaves autostart alone and says how to start the proxy', asyn
   assert.deepEqual(autostart.calls, []);
   assert.match(output, /^Start the proxy yourself with: cckit start$/m);
   assert.match(output, /^ {2}Proxy {6}not running — start it with: cckit start$/m);
-  assert.match(output, /^ {2}cckit start {15}Start the proxy in the foreground$/m);
+  assert.match(output, /^ {2}cckit start {22}Start the proxy in the foreground$/m);
 });
 
 test('without autostart support the reason is printed and no question is asked', async () => {
@@ -339,7 +342,7 @@ test('an already enabled autostart is re-enabled without a question', async () =
 
   assert.equal(code, 0);
   assert.equal(prompter.remaining(), 0);
-  assert.deepEqual(autostart.calls, [{ port: 8467 }]);
+  assert.deepEqual(autostart.calls, ['stop', { port: 8467 }]);
   assert.match(output, /Autostart is already enabled\. Restarting the proxy to pick up your keys\./);
   assert.doesNotMatch(output, /moves from port/);
 });
@@ -351,7 +354,7 @@ test('re-enabling on another port says so', async () => {
     autostart: fakeAutostart({ enabled: true, port: 9000 }),
   });
 
-  assert.deepEqual(autostart.calls, [{ port: 8467 }]);
+  assert.deepEqual(autostart.calls, ['stop', { port: 8467 }]);
   assert.match(output, /The background proxy moves from port 9000 to port 8467\./);
 });
 
@@ -379,6 +382,86 @@ test('a throwing support or status check never stops the wizard', async () => {
   });
   assert.equal(asked.code, 0);
   assert.deepEqual(unreadable.calls, [{ port: 8467 }]);
+});
+
+test('busy ports prevent wizard registration and still finish the remaining steps', async () => {
+  for (const enabled of [false, true]) {
+    const checked = [];
+    const { code, output, autostart } = await run({
+      keys: { 'key-1': SECRETS.a },
+      script: enabled ? [{ select: 'Continue' }] : [{ select: 'Continue' }, { select: YES }],
+      autostart: fakeAutostart({ enabled }),
+      checkPort: async (port) => { checked.push(port); return true; },
+      ready: async () => { throw new Error('must not probe'); },
+    });
+    assert.equal(code, 0);
+    assert.deepEqual(checked, [8467]);
+    assert.deepEqual(autostart.calls, enabled ? ['stop'] : []);
+    assert.match(output, /Port 8467 is already in use by another program/);
+    assert.match(output, /Ctrl-C/);
+    assert.match(output, /Step 3 of 3 — Coding assistants/);
+    assert.match(output, /Setup complete/);
+    assert.match(output, /Proxy {6}not running/);
+    if (enabled) assert.match(output, /Autostart stays enabled.*cckit restart/);
+    else assert.match(output, /Nothing was written or registered/);
+  }
+});
+
+test('port checks distinguish accepted TCP connections from refused connections', async (t) => {
+  const server = http.createServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  assert.equal(await portInUse(port), true);
+  await new Promise((resolve) => server.close(resolve));
+  assert.equal(await portInUse(port), false);
+});
+
+test('bind checks return busy only for EADDRINUSE and close successful binds', async () => {
+  for (const code of ['EADDRINUSE', 'EACCES', null]) {
+    let errorHandler;
+    let closed = false;
+    const pending = portInUse(9100, { createServer: () => ({
+      once(event, handler) { assert.equal(event, 'error'); errorHandler = handler; },
+      listen(port, host, listening) {
+        assert.equal(port, 9100);
+        assert.equal(host, '127.0.0.1');
+        if (code) errorHandler(Object.assign(new Error('bind refused'), { code }));
+        else listening();
+      },
+      close(done) { closed = true; done(); },
+    }) });
+    if (code === 'EACCES') await assert.rejects(pending, /bind refused/);
+    else assert.equal(await pending, code === 'EADDRINUSE');
+    assert.equal(closed, code === null);
+  }
+});
+
+test('busy new ports preserve the old proxy and wizard skips assistant entries', async () => {
+  const autostart = fakeAutostart({ enabled: true, port: 9000 });
+  const harnesses = fakeHarnesses({ entries: [entry('opencode', 'OpenCode', { configured: true })] });
+  const result = await run({ keys: { main: SECRETS.a }, script: [{ select: 'Continue' }], autostart, harnesses, checkPort: async () => true });
+  assert.deepEqual(autostart.calls, []);
+  assert.deepEqual(harnesses.calls, []);
+  assert.match(result.output, /Nothing changed.*still running on port 9000/);
+  assert.match(result.output, /Base URL {3}http:\/\/127\.0\.0\.1:9000\/v1/);
+  assert.match(result.output, /requested port 8467 was not applied/);
+  assert.match(result.output, /No coding assistant was changed/);
+});
+
+test('free new ports are checked before stopping the old proxy', async () => {
+  const calls = [];
+  await prepareBackground({ autostart: { stop: async () => calls.push('stop') }, status: { enabled: false, running: true, port: 9000 }, port: 9100, checkPort: async () => { calls.push('bind'); return false; } });
+  assert.deepEqual(calls, ['bind', 'stop']);
+});
+
+test('preparing background startup stops the running service before checking its port', async () => {
+  const calls = [];
+  await prepareBackground({
+    autostart: { status: async () => ({ enabled: true, running: true }), stop: async () => { calls.push('stop'); } },
+    port: 9000,
+    checkPort: async (port) => { calls.push(port); return false; },
+  });
+  assert.deepEqual(calls, ['stop', 9000]);
 });
 
 test('a failing enable prints the message, goes on, and counts autostart as off', async () => {
@@ -640,14 +723,16 @@ test('the summary lists the models, the connection details and the commands', as
     '  Proxy      not running — start it with: cckit start',
     '',
     'Commands',
-    '  cckit start               Start the proxy in the foreground',
-    '  cckit connection          Show base URL and API key again',
-    '  cckit models              List the current models',
-    '  cckit limits              Show plan, limits and resets for each key',
-    '  cckit keys add <label>    Add another CCode API key',
-    '  cckit autostart status    Background start: enable | disable | status | restart',
-    '  cckit harness list        Coding assistants: list | add <id> | remove <id>',
-    '  cckit setup               Run this setup again',
+    '  cckit start                      Start the proxy in the foreground',
+    '  cckit restart                    Restart the background proxy',
+    '  cckit stop                       Stop the background proxy',
+    '  cckit connection                 Show base URLs and API key again',
+    '  cckit models                     List the current models',
+    '  cckit limits                     Show plan, limits and resets for each key',
+    '  cckit keys add/remove <label>    Add or remove a CCode API key',
+    '  cckit autostart status           Background start: enable | disable | status',
+    '  cckit harness list               Coding assistants: list | add <id> | remove <id>',
+    '  cckit setup                      Run this setup again',
   ]);
   assert.ok(output.includes(PROXY_KEY));
 });
@@ -658,9 +743,17 @@ test('with autostart on, the summary leaves cckit start out', async () => {
     script: [{ select: 'Continue' }, { select: YES }],
   });
   const commands = lines.slice(lines.indexOf('Commands') + 1);
-  assert.equal(commands.length, 7);
-  assert.ok(commands.every((line) => !line.startsWith('  cckit start ')));
-  assert.equal(commands[0], '  cckit connection          Show base URL and API key again');
+  assert.deepEqual(commands, [
+    '  cckit restart                    Restart the background proxy',
+    '  cckit stop                       Stop the background proxy',
+    '  cckit connection                 Show base URLs and API key again',
+    '  cckit models                     List the current models',
+    '  cckit limits                     Show plan, limits and resets for each key',
+    '  cckit keys add/remove <label>    Add or remove a CCode API key',
+    '  cckit autostart status           Background start: enable | disable | status',
+    '  cckit harness list               Coding assistants: list | add <id> | remove <id>',
+    '  cckit setup                      Run this setup again',
+  ]);
 });
 
 test('a partial catalog is called out in one line', async () => {

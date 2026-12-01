@@ -95,16 +95,18 @@ Connection
   Proxy      running in the background, starts automatically
 
 Commands
-  cckit connection          Show base URL and API key again
-  cckit models              List the current models
-  cckit limits              Show plan, limits and resets for each key
-  cckit keys add <label>    Add another CCode API key
-  cckit autostart status    Background start: enable | disable | status | restart
-  cckit harness list        Coding assistants: list | add <id> | remove <id>
-  cckit setup               Run this setup again
+  cckit restart                    Restart the background proxy
+  cckit stop                       Stop the background proxy
+  cckit connection                 Show base URLs and API key again
+  cckit models                     List the current models
+  cckit limits                     Show plan, limits and resets for each key
+  cckit keys add/remove <label>    Add or remove a CCode API key
+  cckit autostart status           Background start: enable | disable | status
+  cckit harness list               Coding assistants: list | add <id> | remove <id>
+  cckit setup                      Run this setup again
 ```
 
-Without autostart, the `Proxy` line reads `not running — start it with: cckit start` and the command list begins with `cckit start`.
+Without autostart, the `Proxy` line reads `not running — start it with: cckit start` and the command list begins with `cckit start`. `cckit stop` and `cckit restart` always remain in the list, but control only the background proxy.
 
 Running the setup again keeps your keys. It restarts the background proxy so that it uses the current keys, refreshes the assistant entries it wrote earlier and asks only about what is new.
 
@@ -233,7 +235,8 @@ cckit keys remove <label>    # remove a key
 cckit autostart enable       # start in the background at login
 cckit autostart disable      # stop it and remove the autostart entry
 cckit autostart status       # show whether it is enabled and running
-cckit autostart restart      # restart the background proxy
+cckit restart               # start or restart the background proxy
+cckit stop                  # stop the background proxy; leave autostart on
 cckit harness list           # list supported assistants
 cckit harness add <id>       # add or refresh an assistant's entry
 cckit harness remove <id>    # remove the entry again
@@ -241,20 +244,20 @@ cckit harness remove <id>    # remove the entry again
 
 `cckit limits` shows the credits per window reported by CCode; the proxy cannot change them.
 
-Key changes take effect after a restart of the proxy: run `cckit autostart restart` for the background proxy. `cckit setup`, `cckit autostart enable` and `cckit harness add` accept `--port` too, and the autostart entry and the assistant entries store the port you give.
+Key changes take effect after a restart of the proxy: run `cckit restart` for the background proxy. `cckit setup`, `cckit autostart enable` and `cckit harness add` accept `--port` too, and the autostart entry and the assistant entries store the port you give.
 
 <details>
 <summary>Autostart on Linux, macOS and Windows</summary>
 
 Autostart starts the proxy in the background, without a window, when you log in. When the proxy stops with an error, for example because the network is not up yet at login, the system starts it again after 30 seconds, as often as needed. It recovers by itself once the network is there.
 
-Some errors do not go away until you change something: no key is stored, CCode rejected every stored key, or the port is already in use. In these cases `cckit start` ends with exit code 78 and the system does not start it again, so a rejected key does not keep sending requests to CCode. After you fix the cause, run `cckit autostart restart`. Each system uses its own mechanism:
+Some errors do not go away until you change something: no key is stored, CCode rejected every stored key, or the port is already in use. In these cases `cckit start` ends with exit code 78 and the system does not start it again, so a rejected key does not keep sending requests to CCode. After you fix the cause, run `cckit restart`. Each system uses its own mechanism:
 
 - **Linux:** a systemd user service named `ccode-kit.service`. Its output goes to the journal: `journalctl --user -u ccode-kit`. The service starts at login. On a server without login sessions, `loginctl enable-linger "$USER"` makes it start at boot.
 - **macOS:** a LaunchAgent named `io.github.zepigit.ccode-kit`. Its output goes to `~/Library/Logs/ccode-kit/proxy.log`.
 - **Windows:** a scheduled task named `CCode-Kit Proxy` that runs at logon without administrator rights. Its output goes to `proxy.log` in the kit's config folder, `%USERPROFILE%\.config\ccode-kit`.
 
-The background proxy reads its keys from the same folder as the `cckit` commands. After you add or remove a key, run `cckit autostart restart`. `cckit autostart disable` stops the proxy and removes what `cckit autostart enable` wrote.
+The background proxy reads its keys from the same folder as the `cckit` commands. After you add or remove a key, run `cckit restart`. `cckit stop` stops only the background proxy and leaves autostart on: it starts again at the next login or reboot, or immediately with `cckit restart`. The aliases `cckit autostart stop` and `cckit autostart restart` work too. A proxy started with `cckit start` in a terminal is stopped with Ctrl-C there; the background commands do not control it. `cckit autostart disable` stops the background proxy and removes what `cckit autostart enable` wrote.
 
 </details>
 
@@ -279,8 +282,10 @@ The background proxy reads its keys from the same folder as the `cckit` commands
 - **`model_not_found` (Chat Completions) or `not_found_error` (Messages) from the proxy:** the model ID is not in the current catalog. The proxy tries a refresh for unknown models at most once a minute and refreshes a list older than an hour in the background when requested. Check `GET /v1/models` and retry after a minute for newly added models. Run `cckit harness add <id>` to refresh an assistant's snapshot; only stored key changes need a proxy restart.
 - **HTTP 429 `insufficient_quota` (Chat Completions) or `rate_limit_error` saying “No upstream key is currently usable” (Messages):** every key is on cooldown. Retry after `Retry-After` (at most a minute); `cckit limits` shows whether the window is really used up. While a request is streaming, it can also show the 5-hour window as used up because CCode reserves the largest possible answer until the stream ends.
 - **HTTP 401 `invalid_api_key` (Chat Completions) or `authentication_error` saying “Invalid API key” (Messages) from the proxy:** your client sends the wrong local key. Copy it again from `cckit connection`.
-- **HTTP 401 `upstream_invalid_api_key` (Chat Completions) or `authentication_error` with an upstream HTTP message (Messages):** CCode rejected one of your stored keys. Remove it and add the current one, then run `cckit autostart restart` if the proxy runs in the background.
+- **HTTP 401 `upstream_invalid_api_key` (Chat Completions) or `authentication_error` with an upstream HTTP message (Messages):** CCode rejected one of your stored keys. Remove it and add the current one, then run `cckit restart` if the proxy runs in the background.
 - **HTTP 403 `permission_error` on Messages:** CCode refused the request. Try another model or check your plan; the response cannot distinguish these causes.
+- **`Port N is already in use by another program`:** stop the program using that port, usually a proxy launched with `cckit start` (Ctrl-C in its terminal), then retry. Background startup checks the port by briefly binding it. On the same port it first stops its service; when moving to another port it checks before stopping, so a busy new port leaves the old proxy unchanged. The wizard then skips assistant changes and shows the old connection URLs. For a conflict on the same port, a conflict leaves existing autostart enabled but the background proxy stopped, so run `cckit restart` after freeing the port. A first-time enable writes or registers nothing on a conflict.
+- **`There is no background proxy because autostart is off`:** `cckit stop` and `cckit restart` control only the background proxy. Turn it on with `cckit autostart enable`; stop a proxy launched with `cckit start` using Ctrl-C in its terminal.
 - **`Autostart is not available here`:** the message names the reason. On Linux, autostart needs a systemd user session. Containers and WSL without systemd have none; on WSL, enable systemd with `systemd=true` under `[boot]` in `/etc/wsl.conf`. On macOS, autostart needs a desktop login session, so run the setup in Terminal on the Mac itself, not over SSH. On Windows, it needs `schtasks.exe` and `wscript.exe`. Until autostart works, start the proxy yourself with `cckit start`.
 - **`cckit` is not found after the install:** the folder that holds the command is not on your `PATH`. The installer prints the line that adds it. Open a new terminal after you add it.
 - **`running scripts is disabled on this system` in Windows PowerShell:** npm installs `cckit.ps1` next to `cckit.cmd`, and PowerShell prefers the `.ps1`. The default execution policy on Windows client editions, `Restricted`, refuses it, and `npm` fails the same way. Type `cckit.cmd` and `npm.cmd` instead (for example `cckit.cmd setup`), run the commands in Command Prompt, or allow local scripts for your user with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`. The kit does not change the policy itself.

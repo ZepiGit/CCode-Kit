@@ -73,7 +73,7 @@ async function must(pending, label, hint) {
 }
 
 function notEnabled() {
-  return new Error('Autostart is not enabled. Run: cckit autostart enable');
+  return new Error('There is no background proxy because autostart is off. Turn it on with: cckit autostart enable. A proxy started with cckit start in a terminal is stopped with Ctrl-C there.');
 }
 
 function checkPort(port) {
@@ -220,6 +220,12 @@ function linuxBackend(ctx) {
       if (installed) await must(systemctl('daemon-reload'), labelOf('daemon-reload'));
     },
 
+    async stop() {
+      const current = await status();
+      if (!current.enabled && !current.running) throw notEnabled();
+      await must(systemctl('stop', UNIT_NAME), labelOf('stop', UNIT_NAME));
+    },
+
     async restart() {
       if (!(await status()).enabled) throw notEnabled();
       await must(systemctl('restart', UNIT_NAME), labelOf('restart', UNIT_NAME));
@@ -347,6 +353,11 @@ function darwinBackend(ctx) {
     async disable() {
       if (await loaded()) await unload();
       await fs.rm(plistPath, { force: true });
+    },
+
+    async stop() {
+      if (!(await exists(fs, plistPath))) throw notEnabled();
+      if (await loaded()) await unload();
     },
 
     async restart() {
@@ -583,6 +594,12 @@ function windowsBackend(ctx) {
       await fs.rm(launcherPath, { force: true });
     },
 
+    async stop() {
+      const current = await status();
+      if (!current.enabled && !current.running) throw notEnabled();
+      await endTask();
+    },
+
     async restart() {
       if (!(await status()).enabled) throw notEnabled();
       await endTask();
@@ -606,6 +623,7 @@ function unsupportedBackend(platform) {
     enable: unavailable,
     disable: async () => {},
     restart: unavailable,
+    stop: unavailable,
     logHint: () => '',
   };
 }

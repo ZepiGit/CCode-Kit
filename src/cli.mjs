@@ -4,7 +4,7 @@ import { addKey, listKeys, loadState, removeKey, validateLabel } from './state.m
 const DEFAULT_PORT = 8467;
 // Exit code of a start that cannot succeed until the user changes something; src/autostart.mjs relies on it.
 const EXIT_PERMANENT = 78;
-const BACKGROUND_RESTART_HINT = 'A proxy running in the background needs: cckit autostart restart';
+const BACKGROUND_RESTART_HINT = 'A proxy running in the background needs: cckit restart';
 const PARTIAL_CATALOG_WARNING =
   'Warning: the model catalog is partial because one or more stored keys could not be queried. ' +
   'No key details are logged.';
@@ -34,7 +34,10 @@ Usage:
                                  Start the proxy in the background when you log in.
   cckit autostart disable        Stop the background proxy and remove the autostart entry.
   cckit autostart status         Show whether autostart is on and the proxy is running.
-  cckit autostart restart        Restart the background proxy (after changing keys).
+  cckit restart                  Restart or start the background proxy (after changing keys).
+  cckit stop                     Stop the background proxy; leave autostart enabled.
+  cckit autostart restart        Alias for cckit restart.
+  cckit autostart stop           Alias for cckit stop.
   cckit harness list             List supported coding assistants and whether the proxy is
                                  set up in each.
   cckit harness add <id>... [--port <port>]
@@ -47,11 +50,13 @@ background service or edits a coding assistant's settings only when you say yes 
 "cckit setup" or run "cckit autostart enable" or "cckit harness add" yourself. Any other
 Chat Completions or Anthropic Messages client works with its printed base URL and the local key.
 The OpenAI Responses API is not offered.
+"cckit stop" and "cckit restart" act only on the background proxy; stop leaves autostart
+on. Stop a proxy started in a terminal with Ctrl-C in that terminal.
 
 CCode-Kit refreshes the catalog at startup, on unknown models (at most once a minute), and
 in the background when the list is older than an hour or chats need a key whose catalog
 could not be checked. Keys CCode rejected are retried by the other triggers. Stored key changes take effect
-after a restart ("cckit autostart restart" for a proxy running in the background).
+after a restart ("cckit restart" for a proxy running in the background).
 "cckit start" exits with code 78 when it cannot work until you change something (no keys
 stored, every key rejected by CCode, or the port is in use) and with 1 on any other failure.
 
@@ -351,8 +356,8 @@ async function requireBackground(service, port, proxyKey, what) {
 
 async function autostart(args) {
   const [sub, ...rest] = args;
-  if (!['enable', 'disable', 'status', 'restart'].includes(sub)) {
-    fail('Usage: cckit autostart <enable [--port <port>]|disable|status|restart>. See cckit --help.', 2);
+  if (!['enable', 'disable', 'status', 'restart', 'stop'].includes(sub)) {
+    fail('Usage: cckit autostart <enable [--port <port>]|disable|status|restart|stop>. See cckit --help.', 2);
   }
   let port;
   if (sub === 'enable') port = parsePort(rest);
@@ -365,6 +370,12 @@ async function autostart(args) {
     const { state } = await storedKeys();
     const support = await service.support();
     if (!support.supported) fail(unavailable(support), 1);
+    const { prepareBackground } = await import('./setup.mjs');
+    try {
+      await prepareBackground({ autostart: service, port });
+    } catch (error) {
+      fail(error.message);
+    }
     await service.enable({ port });
     await requireBackground(service, port, state.proxyKey, 'Autostart is enabled');
     console.log(
@@ -380,9 +391,26 @@ async function autostart(args) {
     return;
   }
 
-  if (sub === 'restart') {
+  if (sub === 'restart' || sub === 'stop') {
+    const status = await service.status();
+    if (!status.enabled && !(sub === 'stop' && status.running)) {
+      fail('There is no background proxy because autostart is off. Turn it on with: cckit autostart enable. A proxy started with cckit start in a terminal is stopped with Ctrl-C there.');
+    }
+    if (sub === 'stop') {
+      await service.stop();
+      console.log(status.enabled
+        ? 'The background proxy is stopped. Autostart stays on: it starts again at the next login or reboot, or now with: cckit restart'
+        : 'The background proxy is stopped. Autostart stays off. Turn it on with: cckit autostart enable');
+      return;
+    }
+    const { prepareBackground } = await import('./setup.mjs');
+    const port = status.port ?? DEFAULT_PORT;
+    try {
+      await prepareBackground({ autostart: service, port, status });
+    } catch (error) {
+      fail(error.message);
+    }
     await service.restart();
-    const { port } = await service.status();
     await requireBackground(service, port ?? DEFAULT_PORT, (await loadState()).proxyKey, 'A restart was requested');
     console.log('The background proxy was restarted and uses your current keys.');
     return;
@@ -400,7 +428,7 @@ async function autostart(args) {
     const onPort = status.port ? ` on port ${status.port}` : '';
     console.log(`Autostart is on and the proxy is running in the background${onPort}.`);
   } else {
-    console.log(`Autostart is on, but the proxy is not running. ${service.logHint()}`);
+    console.log(`Autostart is on, but the proxy is not running. Start it with: cckit restart. ${service.logHint()}`);
   }
 }
 
@@ -510,6 +538,11 @@ async function main(args) {
       return;
     case 'start':
       await start(parsePort(rest));
+      return;
+    case 'stop':
+    case 'restart':
+      if (rest.length) fail(`Usage: cckit ${command}`, 2);
+      await autostart([command]);
       return;
     case 'connection':
       await connection(parsePort(rest));

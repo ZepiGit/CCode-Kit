@@ -285,13 +285,46 @@ test('linux: restart needs an enabled unit', async (t) => {
   const { autostart, run } = await linuxFixture(t, {
     respond: (command) => (command.endsWith(`is-enabled ${UNIT}`) ? { code: enabled ? 0 : 1, stdout: enabled ? 'enabled\n' : 'disabled\n' } : undefined),
   });
-  await assert.rejects(autostart.restart(), /not enabled/);
+  await assert.rejects(autostart.restart(), /autostart is off/);
   assert.ok(!run.calls.some((call) => call.includes(' restart ')));
 
   enabled = true;
   run.calls.length = 0;
   await autostart.restart();
   assert.equal(run.calls.at(-1), `systemctl --user restart ${UNIT}`);
+});
+
+test('linux: stop keeps the enabled unit and restart starts a stopped proxy', async (t) => {
+  let enabled = false;
+  let running = false;
+  const { autostart, run, vfs, unitPath } = await linuxFixture(t, { respond: (command) => {
+    if (command.includes('is-enabled')) return { code: enabled ? 0 : 1, stdout: enabled ? 'enabled' : 'disabled' };
+    if (command.includes('is-active')) return { code: running ? 0 : 3 };
+    if (command.includes(' enable ')) enabled = true;
+    if (command.includes(' restart ')) running = true;
+    if (command.includes(' stop ')) running = false;
+  } });
+  await assert.rejects(autostart.stop(), /autostart is off/);
+  await autostart.enable({ port: 9001 });
+  const definition = await vfs.read(unitPath, 'utf8');
+  run.calls.length = 0;
+  await autostart.stop();
+  assert.ok(run.calls.includes('systemctl --user stop ' + UNIT));
+  assert.deepEqual(await autostart.status(), { enabled: true, running: false, port: 9001 });
+  await autostart.stop();
+  await autostart.restart();
+  assert.deepEqual(await autostart.status(), { enabled: true, running: true, port: 9001 });
+  assert.equal(await vfs.read(unitPath, 'utf8'), definition);
+  assert.ok(!run.calls.some((call) => /disable|daemon-reload/.test(call)));
+});
+
+test('linux: stop accepts an externally disabled but running unit', async (t) => {
+  const { autostart, run } = await linuxFixture(t, { respond: (command) => {
+    if (command.includes('is-enabled')) return { code: 1, stdout: 'disabled' };
+    if (command.includes('is-active')) return { code: 0 };
+  } });
+  await autostart.stop();
+  assert.equal(run.calls.at(-1), 'systemctl --user stop ' + UNIT);
 });
 
 test('linux: support follows the user manager and names the reason when it is missing', async (t) => {
@@ -494,7 +527,7 @@ test('macos: disable unloads and removes the agent, and is fine when nothing is 
 test('macos: restart needs an installed agent; it kicks a loaded one and reloads an unloaded one', async (t) => {
   const sim = launchdSimulator();
   const { autostart, run } = await macFixture(t, { sim });
-  await assert.rejects(autostart.restart(), /not enabled/);
+  await assert.rejects(autostart.restart(), /autostart is off/);
 
   await autostart.enable({ port: 8467 });
   run.calls.length = 0;
@@ -512,6 +545,24 @@ test('macos: restart needs an installed agent; it kicks a loaded one and reloads
     `launchctl print ${MAC_TARGET}`,
   ]);
   assert.equal(sim.state.running, true);
+});
+
+test('macos: stop unloads without removing the plist and restart bootstraps it again', async (t) => {
+  const { autostart, run, vfs, sim } = await macFixture(t);
+  await assert.rejects(autostart.stop(), /autostart is off/);
+  await autostart.enable({ port: 9001 });
+  const definition = await vfs.read(MAC_PLIST, 'utf8');
+  run.calls.length = 0;
+  await autostart.stop();
+  assert.ok(run.calls.includes('launchctl bootout ' + MAC_TARGET));
+  assert.equal(sim.state.loaded, false);
+  assert.deepEqual(await autostart.status(), { enabled: true, running: false, port: 9001 });
+  await autostart.stop();
+  await autostart.restart();
+  assert.ok(run.calls.includes('launchctl bootstrap gui/501 ' + MAC_PLIST));
+  assert.equal(sim.state.running, true);
+  assert.equal(await vfs.read(MAC_PLIST, 'utf8'), definition);
+  assert.ok(!run.calls.some((call) => call.includes('kickstart')));
 });
 
 test('macos: support needs a desktop login session for the user', async (t) => {
@@ -816,7 +867,7 @@ test('windows: a task that cannot be stopped is reported and nothing is replaced
   const installed = await readLauncher(vfs);
 
   sim.state.endFailure = { code: 1, stderr: 'ERROR: Access is denied.\r\n' };
-  for (const act of [() => autostart.enable({ port: 9002 }), () => autostart.restart(), () => autostart.disable()]) {
+  for (const act of [() => autostart.enable({ port: 9002 }), () => autostart.restart(), () => autostart.stop(), () => autostart.disable()]) {
     run.calls.length = 0;
     await assert.rejects(settle(t, act()), (error) => {
       assert.match(error.message, /"schtasks \/End"/);
@@ -855,7 +906,7 @@ test('windows: a failing query is no proof that the task stopped, so nothing is 
     { queryFailure: denied, said: /Access is denied/ },
   ];
   for (const scenario of scenarios) {
-    for (const action of ['enable', 'restart', 'disable']) {
+    for (const action of ['enable', 'restart', 'stop', 'disable']) {
       const { autostart, run, vfs, sim } = await winFixture(t);
       await autostart.enable({ port: 8467 });
       const installed = await readLauncher(vfs);
@@ -957,7 +1008,7 @@ test('windows: a failing delete is reported and keeps the launcher', async (t) =
 
 test('windows: restart needs a registered task and ends the old run before starting a new one', async (t) => {
   const { autostart, run } = await winFixture(t);
-  await assert.rejects(autostart.restart(), /not enabled/);
+  await assert.rejects(autostart.restart(), /autostart is off/);
 
   await autostart.enable({ port: 8467 });
   run.calls.length = 0;
@@ -965,6 +1016,34 @@ test('windows: restart needs a registered task and ends the old run before start
   const end = run.calls.indexOf(`schtasks /End /TN ${TASK}`);
   const start = run.calls.indexOf(`schtasks /Run /TN ${TASK}`);
   assert.ok(end >= 0 && start > end);
+});
+
+test('windows: stop verifies termination and leaves the task and launcher for restart', async (t) => {
+  const { autostart, run, vfs, sim } = await winFixture(t);
+  await assert.rejects(autostart.stop(), /autostart is off/);
+  await autostart.enable({ port: 9001 });
+  const definition = await readLauncher(vfs);
+  const task = sim.state.task;
+  run.calls.length = 0;
+  await autostart.stop();
+  assert.ok(run.calls.includes('schtasks /End /TN ' + TASK));
+  assert.deepEqual(await autostart.status(), { enabled: true, running: false, port: 9001 });
+  await autostart.stop();
+  await autostart.restart();
+  assert.ok(run.calls.includes('schtasks /Run /TN ' + TASK));
+  assert.equal(sim.state.running, true);
+  assert.equal(sim.state.task, task);
+  assert.equal(await readLauncher(vfs), definition);
+  assert.ok(!run.calls.some((call) => call.includes('/Create') || call.includes('/Delete')));
+});
+
+test('windows: stop accepts an externally disabled but running task', async (t) => {
+  const { autostart, sim } = await winFixture(t);
+  await autostart.enable({ port: 9001 });
+  sim.state.task = sim.state.task.replace('<Settings>', '<Settings><Enabled>false</Enabled>');
+  await autostart.stop();
+  assert.equal(sim.state.running, false);
+  assert.notEqual(sim.state.task, undefined);
 });
 
 test('windows: support needs Task Scheduler and Windows Script Host', async (t) => {

@@ -301,6 +301,9 @@ export function createAutostart() {
     async disable() {
       log({ call: 'disable' });
     },
+    async stop() {
+      log({ call: 'stop' });
+    },
     async restart() {
       log({ call: 'restart' });
       if (process.env.FAKE_NOT_ENABLED) throw new Error('Autostart is not enabled. Run: cckit autostart enable');
@@ -320,6 +323,12 @@ async function sandbox(t) {
   for (const [name, source] of Object.entries(FAKE_MODULES)) {
     await writeFile(path.join(dir, 'src', `${name}.mjs`), source);
   }
+  const setupPath = path.join(dir, 'src', 'setup.mjs');
+  await cp(setupPath, path.join(dir, 'src', 'real-setup.mjs'));
+  await writeFile(setupPath, `export * from './real-setup.mjs';
+import { prepareBackground as prepare } from './real-setup.mjs';
+export const prepareBackground = (options) => prepare({ ...options, checkPort: async () => process.env.FAKE_PORT_BUSY === '1' });
+`);
   const log = path.join(dir, 'calls.jsonl');
   return {
     run: (args, options = {}) =>
@@ -356,7 +365,10 @@ test('--help documents every command and no longer says nothing is installed', a
     'cckit autostart enable [--port <port>]',
     'cckit autostart disable',
     'cckit autostart status',
+    'cckit restart',
+    'cckit stop',
     'cckit autostart restart',
+    'cckit autostart stop',
     'cckit harness list',
     'cckit harness add <id>... [--port <port>]',
     'cckit harness remove <id>...',
@@ -387,11 +399,11 @@ test('keys add and remove point background-proxy users at autostart restart', as
     input: 'sk-cli-test-0000000000000000000000000011\n',
   });
   assert.equal(added.code, 0, added.stderr);
-  assert.match(added.stdout, /cckit autostart restart/);
+  assert.match(added.stdout, /cckit restart/);
 
   const removed = await run(['keys', 'remove', 'demo'], { config });
   assert.equal(removed.code, 0, removed.stderr);
-  assert.match(removed.stdout, /cckit autostart restart/);
+  assert.match(removed.stdout, /cckit restart/);
 });
 
 test('keys add without --stdin refuses a piped stdin and says what to do', async (t) => {
@@ -650,7 +662,7 @@ test('autostart enable needs stored keys and uses the requested port', async (t)
   assert.equal(result.code, 0, result.stderr);
   assert.match(result.stdout, new RegExp(`Autostart is on\\..*http://127\\.0\\.0\\.1:${port}/v1`));
   assert.match(result.stdout, /Output goes to the fake log\./);
-  assert.deepEqual(await box.calls(), [{ call: 'enable', options: { port } }]);
+  assert.deepEqual(await box.calls(), [{ call: 'stop' }, { call: 'enable', options: { port } }]);
 });
 
 test('autostart enable says so when the background proxy is not up, and exits 1', async (t) => {
@@ -683,6 +695,51 @@ test('autostart enable says so when the background proxy is not up, and exits 1'
   assert.match(silent.stderr, /not answering on port 49555/);
 });
 
+test('busy ports block first enable before registration and explain the terminal proxy', async (t) => {
+  const config = await tempConfig(t);
+  const box = await sandbox(t);
+  await storeKey(box, config);
+  const result = await box.run(['autostart', 'enable', '--port', '9100'], { config, env: { FAKE_PORT_BUSY: '1' } });
+  assert.equal(result.code, 1);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /Port 9100 is already in use by another program/);
+  assert.match(result.stderr, /cckit start.*Ctrl-C/);
+  assert.match(result.stderr, /Nothing was written or registered/);
+  assert.deepEqual(await box.calls(), []);
+});
+
+test('busy ports after stopping keep autostart enabled and never restart or re-enable', async (t) => {
+  for (const args of [['restart'], ['autostart', 'restart'], ['autostart', 'enable', '--port', '9100']]) {
+    const config = await tempConfig(t);
+    const box = await sandbox(t);
+    await storeKey(box, config);
+    const result = await box.run(args, { config, env: { FAKE_PORT_BUSY: '1', FAKE_STATUS: JSON.stringify({ enabled: true, running: true, port: 9100 }) } });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /Port 9100 is already in use/);
+    assert.match(result.stderr, /Autostart stays enabled but the background proxy is stopped.*cckit restart/);
+    assert.deepEqual(await box.calls(), [{ call: 'stop' }]);
+  }
+});
+
+test('a busy requested new port leaves the old background proxy unchanged', async (t) => {
+  const config = await tempConfig(t);
+  const box = await sandbox(t);
+  await storeKey(box, config);
+  const result = await box.run(['autostart', 'enable', '--port', '9100'], { config, env: { FAKE_PORT_BUSY: '1', FAKE_STATUS: JSON.stringify({ enabled: true, running: true, port: 9000 }) } });
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /Nothing changed.*still running on port 9000/);
+  assert.deepEqual(await box.calls(), []);
+});
+
+test('stop can stop an externally disabled running background proxy without claiming autostart is on', async (t) => {
+  const config = await tempConfig(t);
+  const box = await sandbox(t);
+  const result = await box.run(['stop'], { config, env: { FAKE_STATUS: JSON.stringify({ enabled: false, running: true }) } });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /stopped.*Autostart stays off/);
+  assert.deepEqual(await box.calls(), [{ call: 'stop' }]);
+});
+
 test('autostart enable explains an unsupported system instead of failing obscurely', async (t) => {
   const config = await tempConfig(t);
   const box = await sandbox(t);
@@ -705,7 +762,7 @@ test('autostart status describes off, running and not running', async (t) => {
 
   assert.match(await statusOf({ enabled: false, running: false }), /Autostart is off\. Turn it on with: cckit autostart enable/);
   assert.match(await statusOf({ enabled: true, running: true, port: 8467 }), /Autostart is on and the proxy is running in the background on port 8467\./);
-  assert.match(await statusOf({ enabled: true, running: false }), /Autostart is on, but the proxy is not running\. Output goes to the fake log\./);
+  assert.match(await statusOf({ enabled: true, running: false }), /Autostart is on, but the proxy is not running\. Start it with: cckit restart\. Output goes to the fake log\./);
 });
 
 test('autostart disable calls the module', async (t) => {
@@ -741,15 +798,56 @@ test('autostart restart waits for the proxy on the port autostart reports', asyn
   assert.match(dead.stderr, /Output goes to the fake log\./);
   assert.match(dead.stderr, /Usual causes/);
 
-  assert.deepEqual((await box.calls()).map((entry) => entry.call), ['restart', 'restart']);
+  assert.deepEqual((await box.calls()).map((entry) => entry.call), ['stop', 'restart', 'restart']);
+});
+
+test('stop and autostart stop leave autostart enabled and never wait for the proxy', async (t) => {
+  const config = await tempConfig(t);
+  const box = await sandbox(t);
+  for (const args of [['stop'], ['autostart', 'stop']]) {
+    const result = await box.run(args, { config, env: { FAKE_STATUS: DEAD } });
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout, 'The background proxy is stopped. Autostart stays on: it starts again at the next login or reboot, or now with: cckit restart\n');
+  }
+  assert.deepEqual(await box.calls(), [{ call: 'stop' }, { call: 'stop' }]);
+});
+
+test('top-level restart uses the same honest readiness wait as autostart restart', async (t) => {
+  const config = await tempConfig(t);
+  const box = await sandbox(t);
+  await storeKey(box, config);
+  const port = await answeringProxy(t, (await readState(config)).proxyKey);
+  const env = await fastClock(t);
+  const result = await box.run(['restart'], { config, env: { ...env, FAKE_STATUS: JSON.stringify({ enabled: true, running: true, port }) } });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, 'The background proxy was restarted and uses your current keys.\n');
+  const failed = await box.run(['restart'], { config, env: { ...env, FAKE_STATUS: JSON.stringify({ enabled: true, running: false, port }) } });
+  assert.equal(failed.code, 1);
+  assert.match(failed.stderr, /background proxy is not answering/);
+  assert.deepEqual(await box.calls(), [{ call: 'stop' }, { call: 'restart' }, { call: 'restart' }]);
+});
+
+test('background control commands reject stray arguments before calling services', async (t) => {
+  const config = await tempConfig(t);
+  const box = await sandbox(t);
+  for (const args of [['stop', 'now'], ['restart', '--port', '9000'], ['autostart', 'stop', 'now']]) {
+    const result = await box.run(args, { config });
+    assert.equal(result.code, 2);
+    assert.match(result.stderr, /Usage: cckit/);
+  }
+  assert.deepEqual(await box.calls(), []);
 });
 
 test('autostart restart without autostart fails before waiting for anything', async (t) => {
   const config = await tempConfig(t);
   const box = await sandbox(t);
-  const notEnabled = await box.run(['autostart', 'restart'], { config, env: { FAKE_NOT_ENABLED: '1' } });
-  assert.equal(notEnabled.code, 1);
-  assert.match(notEnabled.stderr, /Autostart is not enabled\. Run: cckit autostart enable/);
+  for (const args of [['stop'], ['restart'], ['autostart', 'stop'], ['autostart', 'restart']]) {
+    const result = await box.run(args, { config });
+    assert.equal(result.code, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'There is no background proxy because autostart is off. Turn it on with: cckit autostart enable. A proxy started with cckit start in a terminal is stopped with Ctrl-C there.\n');
+  }
+  assert.deepEqual(await box.calls(), []);
 });
 
 test('autostart rejects unknown subcommands and stray arguments with exit 2', async (t) => {

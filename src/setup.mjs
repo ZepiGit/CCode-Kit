@@ -1,3 +1,4 @@
+import net from 'node:net';
 import { createStyle } from './prompt.mjs';
 
 const DEFAULT_PORT = 8467;
@@ -55,8 +56,8 @@ export async function waitForProxy({
   }
 }
 
-// True once the background proxy answers on the port and the service manager reports it running
-// (a foreground proxy on the same port would answer the probe and hide a dead background one).
+// Used after prepareBackground has ruled out an existing listener; readiness also requires
+// the service manager to report the new background proxy running.
 // Gives up early when the service is not running after a short grace period, instead of waiting
 // out the whole timeout for a proxy that already exited.
 export async function waitForBackground({
@@ -79,6 +80,31 @@ export async function waitForBackground({
     if (elapsed >= timeoutMs || (!running && elapsed >= graceMs)) return false;
     await sleep(intervalMs);
   }
+}
+
+export function portInUse(port, { createServer = net.createServer } = {}) {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once('error', (error) => {
+      if (error.code === 'EADDRINUSE') resolve(true);
+      else reject(error);
+    });
+    server.listen(port, '127.0.0.1', () => {
+      server.close((error) => error ? reject(error) : resolve(false));
+    });
+  });
+}
+
+export async function prepareBackground({ autostart, port, status, checkPort = portInUse }) {
+  const current = status ?? await autostart.status();
+  const moving = current.running && current.port !== undefined && current.port !== port;
+  if (current.running && !moving) await autostart.stop();
+  if (await checkPort(port)) {
+    throw Object.assign(new Error('Port ' + port + ' is already in use by another program, most likely a proxy started with cckit start in a terminal. Stop that program (Ctrl-C in its terminal) and run the command again.' +
+      (moving ? ' Nothing changed; the background proxy is still running on port ' + current.port + '.'
+        : current.enabled ? ' Autostart stays enabled but the background proxy is stopped. Start it with cckit restart after freeing the port.' : ' Nothing was written or registered.')), { unchanged: moving });
+  }
+  if (moving) await autostart.stop();
 }
 
 async function enterKey({ prompter, out, state, proxy }) {
@@ -123,7 +149,7 @@ async function collectKeys(context) {
   }
 }
 
-async function stepAutostart({ prompter, out, ok, bad, autostart, port, proxyKey, probe, startCommand }) {
+async function stepAutostart({ prompter, out, ok, bad, autostart, port, proxyKey, probe, startCommand, checkPort }) {
   const off = { enabled: false, running: false };
 
   const support = await attempt(() => autostart.support());
@@ -135,6 +161,12 @@ async function stepAutostart({ prompter, out, ok, bad, autostart, port, proxyKey
   }
 
   async function enable() {
+    const prepared = await attempt(() => prepareBackground({ autostart, port, status: status.value ?? off, checkPort }));
+    if (prepared.error) {
+      out(bad(prepared.error.message));
+      if (prepared.error.unchanged) return { ...status.value, mismatch: true };
+      return { enabled: status.value?.enabled === true, running: false, blocked: true };
+    }
     const result = await attempt(() => autostart.enable({ port }));
     if (result.error) {
       out(bad(`Could not enable autostart: ${result.error.message}`));
@@ -250,19 +282,25 @@ function printSummary(context) {
   const suffix = port === DEFAULT_PORT ? '' : ` --port ${port}`;
   const commands = [
     ...(background.enabled ? [] : [[startCommand, 'Start the proxy in the foreground']]),
-    [`cckit connection${suffix}`, 'Show base URL and API key again'],
+    ['cckit restart', 'Restart the background proxy'],
+    ['cckit stop', 'Stop the background proxy'],
+    [`cckit connection${suffix}`, 'Show base URLs and API key again'],
     ['cckit models', 'List the current models'],
     ['cckit limits', 'Show plan, limits and resets for each key'],
-    ['cckit keys add <label>', 'Add another CCode API key'],
-    ['cckit autostart status', 'Background start: enable | disable | status | restart'],
+    ['cckit keys add/remove <label>', 'Add or remove a CCode API key'],
+    ['cckit autostart status', 'Background start: enable | disable | status'],
     ['cckit harness list', 'Coding assistants: list | add <id> | remove <id>'],
     [`cckit setup${suffix}`, 'Run this setup again'],
   ];
   const width = Math.max(...commands.map(([command]) => command.length)) + COMMAND_GAP;
 
   let proxyLine = `not running — start it with: ${startCommand}`;
-  if (background.enabled) {
-    proxyLine = background.running
+  if (background.mismatch) {
+    proxyLine = 'still running on port ' + background.port + '; requested port ' + port + ' was not applied';
+  } else if (background.enabled) {
+    proxyLine = background.blocked
+      ? 'not running — autostart stays enabled; free the port, then run: cckit restart'
+      : background.running
       ? 'running in the background, starts automatically'
       : `starts automatically, but is not answering yet — ${autostart.logHint()}`;
   }
@@ -278,8 +316,8 @@ function printSummary(context) {
   }
   out('');
   out(style.bold('Connection'));
-  out(`  Base URL   ${baseUrl}`);
-  out(`  Anthropic  http://127.0.0.1:${port}`);
+  out(`  Base URL   ${background.mismatch ? `http://127.0.0.1:${background.port}/v1` : baseUrl}`);
+  out(`  Anthropic  http://127.0.0.1:${background.mismatch ? background.port : port}`);
   out(`  API key    ${proxyKey}`);
   out(`  Proxy      ${proxyLine}`);
   out('');
@@ -296,6 +334,7 @@ export async function runSetup({
   autostart,
   harnesses,
   waitForProxy: probe = (options) => waitForBackground({ ...options, autostart }),
+  checkPort = portInUse,
   env = process.env,
 }) {
   const style = createStyle(Boolean(prompter.interactive) && !env.NO_COLOR);
@@ -341,11 +380,13 @@ export async function runSetup({
     proxyKey,
     probe,
     startCommand,
+    checkPort,
   });
 
   out('');
   out(style.bold('Step 3 of 3 — Coding assistants'));
-  await stepAssistants({ prompter, out, ok, bad, harnesses, models, baseUrl, proxyKey });
+  if (background.mismatch) out('No coding assistant was changed: the background proxy is still on port ' + background.port + ', not the requested port ' + port + '.');
+  else await stepAssistants({ prompter, out, ok, bad, harnesses, models, baseUrl, proxyKey });
 
   printSummary({
     out,
