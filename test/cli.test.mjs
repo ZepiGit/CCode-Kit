@@ -327,7 +327,7 @@ async function sandbox(t) {
   await cp(setupPath, path.join(dir, 'src', 'real-setup.mjs'));
   await writeFile(setupPath, `export * from './real-setup.mjs';
 import { prepareBackground as prepare } from './real-setup.mjs';
-export const prepareBackground = (options) => prepare({ ...options, checkPort: async () => process.env.FAKE_PORT_BUSY === '1' });
+export const prepareBackground = (options) => prepare({ ...options, checkPort: async () => { if (process.env.FAKE_PORT_ERROR) throw new Error(process.env.FAKE_PORT_ERROR); return process.env.FAKE_PORT_BUSY === '1'; } });
 `);
   const log = path.join(dir, 'calls.jsonl');
   return {
@@ -377,6 +377,11 @@ test('--help documents every command and no longer says nothing is installed', a
   }
   assert.match(result.stdout, /OpenAI Chat Completions and Anthropic Messages/);
   assert.match(result.stdout, /OpenAI Responses API is not offered/);
+  assert.match(result.stdout, /Print the loopback base URLs and local API key/);
+  assert.match(result.stdout, /or requests need a key whose catalog/);
+  assert.match(result.stdout, /Keys of one account\nshare an allowance/);
+  assert.match(result.stdout, /once a minute when a request needs it/);
+  assert.match(result.stdout, /Section 5 lists key revocation and account closure/);
   assert.match(result.stdout, /"cckit start" exits with code 78 when it cannot work until you change something/);
   assert.doesNotMatch(result.stdout, /does not\s+install a service/);
   assert.match(result.stdout, /only when you say yes in\s+"cckit setup"/);
@@ -728,6 +733,21 @@ test('a busy requested new port leaves the old background proxy unchanged', asyn
   const result = await box.run(['autostart', 'enable', '--port', '9100'], { config, env: { FAKE_PORT_BUSY: '1', FAKE_STATUS: JSON.stringify({ enabled: true, running: true, port: 9000 }) } });
   assert.equal(result.code, 1);
   assert.match(result.stderr, /Nothing changed.*still running on port 9000/);
+  assert.deepEqual(await box.calls(), []);
+});
+
+test('a denied bind on a requested new port reports unchanged state and exits 1', async (t) => {
+  const config = await tempConfig(t);
+  const box = await sandbox(t);
+  await storeKey(box, config);
+  const result = await box.run(['autostart', 'enable', '--port', '9100'], { config, env: {
+    FAKE_PORT_ERROR: 'listen EACCES: permission denied 127.0.0.1:9100',
+    FAKE_STATUS: JSON.stringify({ enabled: true, running: true, port: 9000 }),
+  } });
+  assert.equal(result.code, 1);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, /Port 9100 could not be used: listen EACCES: permission denied/);
+  assert.match(result.stderr, /Nothing changed; the background proxy is still running on port 9000/);
   assert.deepEqual(await box.calls(), []);
 });
 

@@ -99,10 +99,14 @@ export async function prepareBackground({ autostart, port, status, checkPort = p
   const current = status ?? await autostart.status();
   const moving = current.running && current.port !== undefined && current.port !== port;
   if (current.running && !moving) await autostart.stop();
-  if (await checkPort(port)) {
-    throw Object.assign(new Error('Port ' + port + ' is already in use by another program, most likely a proxy started with cckit start in a terminal. Stop that program (Ctrl-C in its terminal) and run the command again.' +
+  const checked = await attempt(() => checkPort(port));
+  if (checked.error || checked.value) {
+    const reason = checked.error
+      ? 'Port ' + port + ' could not be used: ' + checked.error.message
+      : 'Port ' + port + ' is already in use by another program, most likely a proxy started with cckit start in a terminal. Stop that program (Ctrl-C in its terminal) and run the command again.';
+    throw Object.assign(new Error(reason +
       (moving ? ' Nothing changed; the background proxy is still running on port ' + current.port + '.'
-        : current.enabled ? ' Autostart stays enabled but the background proxy is stopped. Start it with cckit restart after freeing the port.' : ' Nothing was written or registered.')), { unchanged: moving });
+        : current.enabled ? ' Autostart stays enabled but the background proxy is stopped. Start it with cckit restart after ' + (checked.error ? 'resolving the port error.' : 'freeing the port.') : ' Nothing was written or registered.')), { unchanged: moving });
   }
   if (moving) await autostart.stop();
 }

@@ -448,6 +448,40 @@ test('busy new ports preserve the old proxy and wizard skips assistant entries',
   assert.match(result.output, /No coding assistant was changed/);
 });
 
+test('denied new ports preserve wizard connections and skip all assistant changes', async () => {
+  const autostart = fakeAutostart({ enabled: true, port: 9000 });
+  const harnesses = fakeHarnesses({ entries: [entry('opencode', 'OpenCode', { configured: true })] });
+  const result = await run({
+    keys: { main: SECRETS.a }, script: [{ select: 'Continue' }], autostart, harnesses,
+    checkPort: async () => { throw Object.assign(new Error('listen EACCES: permission denied 127.0.0.1:8467'), { code: 'EACCES' }); },
+    ready: async () => { throw new Error('must not probe'); },
+  });
+  assert.equal(result.code, 0);
+  assert.deepEqual(autostart.calls, []);
+  assert.deepEqual(harnesses.calls, []);
+  assert.match(result.output, /Port 8467 could not be used: listen EACCES: permission denied/);
+  assert.match(result.output, /Nothing changed; the background proxy is still running on port 9000/);
+  assert.match(result.output, /Base URL {3}http:\/\/127\.0\.0\.1:9000\/v1/);
+  assert.match(result.output, /Anthropic {2}http:\/\/127\.0\.0\.1:9000/);
+  assert.match(result.output, /requested port 8467 was not applied/);
+  assert.match(result.output, /No coding assistant was changed/);
+});
+
+test('same-port bind errors say to resolve the error rather than free the port', async () => {
+  const calls = [];
+  await assert.rejects(prepareBackground({
+    autostart: { stop: async () => calls.push('stop') },
+    status: { enabled: true, running: true, port: 9000 }, port: 9000,
+    checkPort: async () => { throw new Error('EACCES: permission denied'); },
+  }), (error) => {
+    assert.match(error.message, /Port 9000 could not be used: EACCES: permission denied/);
+    assert.match(error.message, /cckit restart after resolving the port error/);
+    assert.doesNotMatch(error.message, /freeing the port/);
+    return true;
+  });
+  assert.deepEqual(calls, ['stop']);
+});
+
 test('free new ports are checked before stopping the old proxy', async () => {
   const calls = [];
   await prepareBackground({ autostart: { stop: async () => calls.push('stop') }, status: { enabled: false, running: true, port: 9000 }, port: 9100, checkPort: async () => { calls.push('bind'); return false; } });

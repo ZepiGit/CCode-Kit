@@ -21,7 +21,7 @@ Usage:
   cckit                          Start the proxy in the foreground (same as cckit start).
   cckit start                    Start the proxy in the foreground.
   cckit start --port <port>      Start on 127.0.0.1:<port> (default ${DEFAULT_PORT}).
-  cckit connection               Print the loopback base URL and local API key.
+  cckit connection               Print the loopback base URLs and local API key.
   cckit connection --port <port> Print them for a specific port.
   cckit models                   List the current -free models for the stored keys.
   cckit limits                   Show plan, limits and resets for each key.
@@ -54,7 +54,7 @@ The OpenAI Responses API is not offered.
 on. Stop a proxy started in a terminal with Ctrl-C in that terminal.
 
 CCode-Kit refreshes the catalog at startup, on unknown models (at most once a minute), and
-in the background when the list is older than an hour or chats need a key whose catalog
+in the background when the list is older than an hour or requests need a key whose catalog
 could not be checked. Keys CCode rejected are retried by the other triggers. Stored key changes take effect
 after a restart ("cckit restart" for a proxy running in the background).
 "cckit start" exits with code 78 when it cannot work until you change something (no keys
@@ -62,11 +62,13 @@ stored, every key rejected by CCode, or the port is in use) and with 1 on any ot
 
 Upstream requests go out the way the CCode app sends them: the same endpoints and body
 format, and the app's runtime user-agent (Bun). The CCode gateway serves -free models on
-the Free plan only to that user-agent. Usage limits are not touched: the gateway enforces
-them per key, and an exhausted key waits for the reset time it reports. CCode treats API
-use from other tools as a paid-plan feature (its error code is plan_required); the
-Acceptable Use Policy (https://ccode.si/acceptable-use, section 3) forbids getting around
-plan limits and lists key revocation and account closure as possible consequences.
+the Free plan only to that user-agent. Usage limits are not touched. Keys of one account
+share an allowance; after a usage-limit error, the proxy re-checks a cooled key at most
+once a minute when a request needs it. CCode treats API use from other tools as a
+paid-plan feature (its error code is plan_required). The Acceptable Use Policy
+(https://ccode.si/acceptable-use), section 3, forbids getting around plan limits,
+creating several accounts for more free credits, and sharing, selling or renting keys
+or accounts. Section 5 lists key revocation and account closure as possible consequences.
 Using Free-plan keys through this proxy is your decision and your risk.
 
 Keys come only from "cckit setup" or "cckit keys add". The CCode app's own stored
