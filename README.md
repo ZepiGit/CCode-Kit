@@ -8,21 +8,37 @@ The kit starts a small proxy on your machine. Your assistant talks to that proxy
 ## Step 1 — Check what you need
 
 - One or more CCode API keys of your own.
-- [Node.js 24 or newer](https://nodejs.org/). Check with `node --version`.
+- [Node.js 24 or newer](https://nodejs.org/). Check with `node --version`. The installer in Step 2 checks it too.
 - A coding assistant or client that speaks OpenAI Chat Completions (`POST /v1/chat/completions`).
 
-The kit has no npm dependencies. It was built and tested on Linux.
+The kit has no npm dependencies. It was built and tested on Linux. On macOS and Windows, the installers, the macOS LaunchAgent and the Windows scheduled task are written from the platforms' documentation and have not been run on those systems yet.
 
 ## Step 2 — Install the kit
+
+macOS and Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ZepiGit/CCode-Kit/main/install.sh | sh
+```
+
+Windows PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/ZepiGit/CCode-Kit/main/install.ps1 | iex
+```
+
+The installer checks for Node.js 24 or newer, installs the kit with npm and starts the setup from Step 3. If npm's global folder is not writable for you, the macOS and Linux installer installs into `~/.local` instead of using sudo. When `~/.local/bin` is not on your `PATH`, it prints the line that adds it. The scripts are [install.sh](install.sh) and [install.ps1](install.ps1); read them first if you like.
+
+The kit installs two commands that do the same thing: `cckit` and its alias `ccode-kit`.
+
+<details>
+<summary>Install with npm or from a clone instead</summary>
 
 ```sh
 npm install -g github:ZepiGit/CCode-Kit
 ```
 
-This installs two commands that do the same thing: `cckit` and its alias `ccode-kit`.
-
-<details>
-<summary>Install from a clone instead</summary>
+Or from a clone:
 
 ```sh
 git clone https://github.com/ZepiGit/CCode-Kit.git
@@ -30,13 +46,70 @@ cd CCode-Kit
 npm install -g .
 ```
 
-`npm link` works too. Run `npm test` in the clone to run the test suite.
+`npm link` works too. Run `npm test` in the clone to run the test suite. Then start the setup:
+
+```sh
+cckit setup
+```
+
+The installers read two environment variables. `CCKIT_REF` installs another branch, tag or commit than `main`. `CCKIT_NO_SETUP=1` skips the setup at the end. On macOS and Linux, put the variable in front of `sh`. In PowerShell, set it before the command:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ZepiGit/CCode-Kit/main/install.sh | CCKIT_NO_SETUP=1 sh
+```
+
+```powershell
+$env:CCKIT_NO_SETUP = '1'; irm https://raw.githubusercontent.com/ZepiGit/CCode-Kit/main/install.ps1 | iex
+```
 
 </details>
 
-## Step 3 — Add your keys and start the proxy
+## Step 3 — Run the setup
 
-Add a key under a label of your choice. The key is read from a hidden prompt:
+The installer starts the guided setup for you. To run it again later, for example to add a key, use:
+
+```sh
+cckit setup
+```
+
+The setup needs an interactive terminal. Move with the arrow keys (or `k` and `j`), pick an option directly with its number and confirm with Enter. Ctrl-C stops the setup. It asks about three things, in this order:
+
+1. **CCode API keys.** Paste a key at the hidden prompt. The setup checks it with CCode and stores it as `key-1`, `key-2` and so on. It does not store a key that CCode rejects. If CCode cannot be reached, it stores the key and warns that it could not check it. After each key, choose `Add another key` or `Continue`. When keys are stored already, the setup lists them first.
+2. **Start automatically.** Choose `Yes, start it automatically` to run the proxy in the background whenever you log in, or `No thanks, I'll handle that myself.` to start it yourself. When the system cannot start the proxy automatically, the setup says why and skips the question.
+3. **Coding assistants.** The setup looks for the assistants listed in Step 5. Choose `Add <assistant>` to write its provider entry, or `Finish setup`. When the setup finds several, it offers `Add all N: …`, `Choose individually` and `Finish setup`.
+
+The summary lists the models CCode offers for your keys, the connection details and the most useful commands (shortened here):
+
+```text
+Setup complete.
+
+Models (7)
+  glm-5.3-free
+  glm-5.4-free
+  …
+
+Connection
+  Base URL   http://127.0.0.1:8467/v1
+  API key    cckit_<your local proxy key>
+  Proxy      running in the background, starts automatically
+
+Commands
+  cckit connection          Show base URL and API key again
+  cckit models              List the current models
+  cckit limits              Show plan, limits and resets for each key
+  cckit keys add <label>    Add another CCode API key
+  cckit autostart status    Background start: enable | disable | status | restart
+  cckit harness list        Coding assistants: list | add <id> | remove <id>
+  cckit setup               Run this setup again
+```
+
+Without autostart, the `Proxy` line reads `not running — start it with: cckit start` and the command list begins with `cckit start`.
+
+Running the setup again keeps your keys. It restarts the background proxy so that it uses the current keys, refreshes the assistant entries it wrote earlier and asks only about what is new.
+
+### Set up by hand
+
+On a server or in a script, where no terminal is available, do the steps yourself. Add a key under a label of your choice. The key is read from a hidden prompt:
 
 ```sh
 cckit keys add main
@@ -58,7 +131,7 @@ cckit start
 CCode-Kit proxy is running.
 Chat Completions base URL: http://127.0.0.1:8467/v1
 Run "cckit connection --port 8467" to print the base URL and local API key.
-Model discovery runs at startup; stored key changes need a restart.
+The model catalog refreshes automatically; stored key changes need a restart.
 ```
 
 In a second terminal, print the connection details:
@@ -72,7 +145,11 @@ Chat Completions base URL: http://127.0.0.1:8467/v1
 Local API key: cckit_<your local proxy key>
 ```
 
+To start the proxy in the background at login instead of in a terminal, run `cckit autostart enable`.
+
 ## Step 4 — Send a first request
+
+The proxy must be running, either in the background (autostart) or in a terminal started with `cckit start`.
 
 ```sh
 curl -sS http://127.0.0.1:8467/v1/chat/completions \
@@ -85,7 +162,23 @@ A reply of `ok` shows that your key, the proxy and CCode work together. `GET /v1
 
 ## Step 5 — Use it in your assistant
 
-Enter three values in your assistant's settings for a custom OpenAI-compatible provider:
+The setup can write the provider entry for OpenCode, OMP, pi, Continue and Goose. To add, refresh or remove an entry later, use the `cckit harness` commands with the assistant's ID (`opencode`, `omp`, `pi`, `continue` or `goose`):
+
+```sh
+cckit harness list              # supported assistants: detected, added
+cckit harness add opencode      # add the entry, or refresh it
+cckit harness remove opencode   # remove it again
+```
+
+An entry registers the proxy as an OpenAI-compatible provider in the assistant's own configuration file. OpenCode, OMP, pi and Goose get a provider with the ID `ccode-kit`. Continue has no custom provider IDs; there the kit adds one model entry per model to `~/.continue/config.yaml`, named `<model id> (CCode-Kit)` with `provider: openai`, after your own models.
+
+An entry holds the base URL, the local key in plain text and the models CCode offered at that moment. The model list does not update itself: run `cckit harness add <id>` or `cckit setup` again to refresh it. The kit overwrites its own entry each time it refreshes it, so make your own changes outside of it.
+
+Before the first change to an existing file, the kit keeps a backup of the original next to it as `<file>.cckit-backup` and prints its path. The kit changes only its own entry. If the file already holds an entry that the kit did not write under the same ID (for Continue, a model whose name ends in `(CCode-Kit)`), the kit stops with an error and leaves the file alone. `cckit harness remove` puts the file back exactly as it was when nothing else in it has changed since (a file the kit created is deleted); otherwise it removes only the kit's entry.
+
+Goose keeps its entry in a file of its own, `custom_providers/ccode-kit.json` in Goose's config folder (by default `~/.config/goose` on macOS and Linux). If you save this provider from Goose's own settings screen, Goose rewrites the file and the kit no longer recognises it. Delete the file and run `cckit harness add goose` again.
+
+Every other client that accepts a custom OpenAI-compatible provider takes three values, which you enter by hand:
 
 | Setting | Value |
 | --- | --- |
@@ -100,23 +193,50 @@ The proxy offers Chat Completions only. Assistants that require the Anthropic Me
 ## The proxy
 
 ```sh
-cckit start                  # start on 127.0.0.1:8467
+cckit setup                  # guided setup: keys, autostart, assistants
+cckit start                  # start in the foreground on 127.0.0.1:8467
 cckit start --port 9000      # start on another port
 cckit connection             # print base URL and local key
+cckit models                 # list the models CCode offers for your keys
+cckit limits                 # show plan, limits and resets for each key
 cckit keys list              # list key labels, never the keys
 cckit keys remove <label>    # remove a key
+cckit autostart enable       # start in the background at login
+cckit autostart disable      # stop it and remove the autostart entry
+cckit autostart status       # show whether it is enabled and running
+cckit autostart restart      # restart the background proxy
+cckit harness list           # list supported assistants
+cckit harness add <id>       # add or refresh an assistant's entry
+cckit harness remove <id>    # remove the entry again
 ```
 
-Key changes take effect after a restart of the proxy.
+`cckit limits` shows the credits per window reported by CCode; the proxy cannot change them.
+
+Key changes take effect after a restart of the proxy: run `cckit autostart restart` for the background proxy. `cckit setup`, `cckit autostart enable` and `cckit harness add` accept `--port` too, and the autostart entry and the assistant entries store the port you give.
+
+<details>
+<summary>Autostart on Linux, macOS and Windows</summary>
+
+Autostart starts the proxy in the background, without a window, when you log in. When the proxy stops with an error, for example because the network is not up yet at login, the system starts it again after 30 seconds, as often as needed. It recovers by itself once the network is there.
+
+Some errors do not go away until you change something: no key is stored, CCode rejected every stored key, or the port is already in use. In these cases `cckit start` ends with exit code 78 and the system does not start it again, so a rejected key does not keep sending requests to CCode. After you fix the cause, run `cckit autostart restart`. Each system uses its own mechanism:
+
+- **Linux:** a systemd user service named `ccode-kit.service`. Its output goes to the journal: `journalctl --user -u ccode-kit`. The service starts at login. On a server without login sessions, `loginctl enable-linger "$USER"` makes it start at boot.
+- **macOS:** a LaunchAgent named `io.github.zepigit.ccode-kit`. Its output goes to `~/Library/Logs/ccode-kit/proxy.log`.
+- **Windows:** a scheduled task named `CCode-Kit Proxy` that runs at logon without administrator rights. Its output goes to `proxy.log` in the kit's config folder, `%USERPROFILE%\.config\ccode-kit`.
+
+The background proxy reads its keys from the same folder as the `cckit` commands. After you add or remove a key, run `cckit autostart restart`. `cckit autostart disable` stops the proxy and removes what `cckit autostart enable` wrote.
+
+</details>
 
 <details>
 <summary>Model catalog, key rotation and errors</summary>
 
-**Model catalog.** At startup the proxy asks CCode for the model catalog with every stored key and keeps the models whose ID ends in `-free`. Each model is served with CCode's own metadata unchanged: context window, maximum output, pricing and capabilities. New models appear at the next start and models CCode no longer offers disappear. A model is only ever sent through a key whose catalog listed it. If no key can read the catalog, the proxy does not start and says why.
+**Model catalog.** At startup the proxy asks CCode for the model catalog with every stored key and keeps the models whose ID ends in `-free`. Each model is served with CCode's own metadata unchanged: context window, maximum output, pricing and capabilities. The model list refreshes automatically: at most once a minute when an unknown model is requested (the request waits for it), and in the background when a list older than an hour is requested. While a stored key still has no catalog, known-model chat requests also trigger a background refresh, at most once a minute, unless CCode rejected that key. Rejected keys are retried by the other refresh triggers. Keys that answer get their new catalog; keys that fail keep their previous one. New models appear and removed models disappear this way. Stored key changes still need a restart. Assistant model lists written by `cckit harness add` remain snapshots. A model is only ever sent through a key whose catalog listed it. If no key can read the catalog, the proxy does not start and says why.
 
-**Key rotation.** Every request uses the first stored key that has no cooldown. When CCode reports that a key's usage limit is reached, the key gets a cooldown until the reset time CCode gives for it, from the `x-ccode-limit-*` response headers or from `GET /v1/limits`, and the request moves on to the next key. A successful response that shows a used-up window puts the key on cooldown as well. When every key is cooling down, the proxy answers HTTP 429 `insufficient_quota` with a `Retry-After` header that points to the earliest reset. Cooldowns are kept in memory and end when the proxy stops.
+**Key rotation.** Every request uses the first stored key that has no cooldown. A successful answer never puts a key on cooldown. After a usage-limit error, the key is on cooldown until the reset time CCode names in the `x-ccode-limit-*` headers, `GET /v1/limits` or `Retry-After`, and the request moves on to the next key. When a request needs a key on cooldown, the proxy re-checks it with CCode once a minute and ends the cooldown if credits are available: CCode counts the largest possible answer of a running streamed request as used until that request ends. Send `max_tokens` (the assistant entries written by `cckit harness add` do, capped at 32000 output tokens); otherwise one streamed request reserves the whole 5-hour window and parallel requests on that key are refused until it ends. When every key is on cooldown, the proxy answers HTTP 429 `insufficient_quota` with `Retry-After` until the next reset or re-check (at most a minute), and names the earliest real reset in its message. Cooldowns are kept in memory and end when the proxy stops.
 
-**Errors.** Other errors from CCode are passed on with their HTTP status and their error code, for example `rate_limit_exceeded` or `concurrency_limit_exceeded`. The proxy writes its own error message. Of CCode's headers only a numeric `Retry-After` is passed on.
+**Errors.** Other errors from CCode are passed on with their HTTP status and their error code, for example `rate_limit_exceeded` or `concurrency_limit_exceeded`. `model_unavailable` means CCode has temporarily switched the model off: use another model. It does not cause key rotation or a cooldown. The proxy writes its own error message. Of CCode's headers only a numeric `Retry-After` is passed on.
 
 **Streaming and limits.** Streamed (`"stream": true`) and plain responses are passed through unchanged. Request bodies are limited to 16 MiB. When your client disconnects, the request to CCode is cancelled.
 
@@ -124,38 +244,53 @@ Key changes take effect after a restart of the proxy.
 
 ## Get help
 
-- **`No CCode API keys stored`:** add one with `cckit keys add <label>`.
+- **`No CCode API keys stored`:** run `cckit setup`, or add a key with `cckit keys add <label>`.
+- **`cckit setup needs an interactive terminal`:** run it in a terminal window. Without one, do its steps yourself: `cckit keys add <label> --stdin`, `cckit autostart enable` and `cckit harness add <id>`.
 - **`model discovery failed for all N key(s)`:** check the keys. The message names the HTTP status and error code for each failure, never the key.
-- **`model_not_found` from the proxy:** the model ID is not in the current catalog. Check `GET /v1/models`, and restart the proxy if CCode added models since it started.
-- **HTTP 429 `insufficient_quota`:** every key is cooling down. Wait for the time in `Retry-After` or add another key.
+- **`model_not_found` from the proxy:** the model ID is not in the current catalog. The proxy tries a refresh for unknown models at most once a minute and refreshes a list older than an hour in the background when requested. Check `GET /v1/models` and retry after a minute for newly added models. Run `cckit harness add <id>` to refresh an assistant's snapshot; only stored key changes need a proxy restart.
+- **HTTP 429 `insufficient_quota`:** every key is on cooldown. Retry after `Retry-After` (at most a minute); `cckit limits` shows whether the window is really used up. While a request is streaming, it can also show the 5-hour window as used up because CCode reserves the largest possible answer until the stream ends.
 - **HTTP 401 `invalid_api_key` from the proxy:** your client sends the wrong local key. Copy it again from `cckit connection`.
-- **HTTP 401 `upstream_invalid_api_key`:** CCode rejected one of your stored keys. Remove it and add the current one.
-- **`Another cckit process holds the state lock`:** another `cckit keys` command is running. If none is, remove the lock file named in the message.
+- **HTTP 401 `upstream_invalid_api_key`:** CCode rejected one of your stored keys. Remove it and add the current one, then run `cckit autostart restart` if the proxy runs in the background.
+- **`Autostart is not available here`:** the message names the reason. On Linux, autostart needs a systemd user session. Containers and WSL without systemd have none; on WSL, enable systemd with `systemd=true` under `[boot]` in `/etc/wsl.conf`. On macOS, autostart needs a desktop login session, so run the setup in Terminal on the Mac itself, not over SSH. On Windows, it needs `schtasks.exe` and `wscript.exe`. Until autostart works, start the proxy yourself with `cckit start`.
+- **`cckit` is not found after the install:** the folder that holds the command is not on your `PATH`. The installer prints the line that adds it. Open a new terminal after you add it.
+- **`running scripts is disabled on this system` in Windows PowerShell:** npm installs `cckit.ps1` next to `cckit.cmd`, and PowerShell prefers the `.ps1`. The default execution policy on Windows client editions, `Restricted`, refuses it, and `npm` fails the same way. Type `cckit.cmd` and `npm.cmd` instead (for example `cckit.cmd setup`), run the commands in Command Prompt, or allow local scripts for your user with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`. The kit does not change the policy itself.
+- **The installer says it needs Node.js 24 or newer:** install the current version from [nodejs.org](https://nodejs.org/), open a new terminal and run the installer again.
+- **`Another cckit process holds the state lock`:** another `cckit keys` or `cckit setup` command is running. If none is, remove the lock file named in the message.
 
 ## Before you use it
 
 - **The proxy presents itself as the CCode app.** CCode serves the free models only to requests from its own app, which runs on the Bun runtime, so the proxy sends Bun's user-agent. It uses the same endpoints and request format as the app and does not touch usage limits: CCode enforces them per key. CCode treats API use from other tools as a paid-plan feature (its error code is `plan_required`), and its [Acceptable Use Policy](https://ccode.si/acceptable-use), section 3, forbids getting around plan limits. Section 5 lists key revocation and account closure as possible consequences. Using Free-plan keys through this proxy is your decision and your risk.
-- **Keys are stored in plain text** in `~/.config/ccode-kit/state.json` (or `$XDG_CONFIG_HOME/ccode-kit/state.json`), readable by your user only. The local proxy key is in the same file. Never share it.
-- **The proxy listens on 127.0.0.1 only** and refuses every request without the local key. It does not read the CCode app's stored credentials, install a service or change your assistant's configuration.
+- **Keys are stored in plain text** in `~/.config/ccode-kit/state.json` (or `$XDG_CONFIG_HOME/ccode-kit/state.json`), readable by your user only. On Windows the folder is `%USERPROFILE%\.config\ccode-kit`, and the file keeps the access rules of your user profile. The local proxy key is in the same file. Never share it.
+- **The local proxy key is also written in plain text** into the configuration file of every assistant you add (Step 5). Treat those files like `state.json`.
+- **The proxy listens on 127.0.0.1 only** and refuses every request without the local key. It does not read the CCode app's stored credentials. It installs a background service or changes an assistant's configuration only when you choose that in `cckit setup` or run `cckit autostart enable` or `cckit harness add` yourself.
 
 ## Update or remove the kit
 
-**Update:** stop the proxy and run the install command again:
+**Update:** stop a proxy that runs in a terminal (Ctrl-C), then run the install command from Step 2 again. Your keys and the local proxy key are kept. The installer starts the setup again: choose `Continue` at the key prompt. The setup restarts the background proxy and refreshes the assistant entries the kit wrote earlier. If you installed with npm, run `npm install -g github:ZepiGit/CCode-Kit` and then `cckit setup` instead.
+
+**Remove:** undo what the setup added first, because these commands belong to the kit. Repeat `cckit harness remove` for each assistant you added.
+
+macOS and Linux:
 
 ```sh
-npm install -g github:ZepiGit/CCode-Kit
-```
-
-Your keys and the local proxy key are kept.
-
-**Remove:** stop the proxy, then run:
-
-```sh
+cckit autostart disable
+cckit harness remove opencode
 npm uninstall -g ccode-kit
-rm -r ~/.config/ccode-kit
+rm -r "${XDG_CONFIG_HOME:-$HOME/.config}/ccode-kit"
 ```
 
-The second command deletes your stored keys and the local proxy key.
+Windows PowerShell, with the `.cmd` commands so that they work under the default execution policy:
+
+```powershell
+cckit.cmd autostart disable
+cckit.cmd harness remove opencode
+npm.cmd uninstall -g ccode-kit
+Remove-Item -Recurse "$env:USERPROFILE\.config\ccode-kit"
+```
+
+The last command of each block deletes your stored keys and the local proxy key. On Windows the folder is `%USERPROFILE%\.config\ccode-kit` unless you set `XDG_CONFIG_HOME`; then delete `ccode-kit` inside that folder instead.
+
+If the installer put the kit into `~/.local`, run `npm uninstall -g --prefix ~/.local ccode-kit` instead of the plain `npm uninstall`. On macOS, also delete the log folder `~/Library/Logs/ccode-kit` if it is still there.
 
 ## More information
 

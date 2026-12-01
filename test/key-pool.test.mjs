@@ -150,7 +150,7 @@ test('cooldown uses the latest reset across exhausted windows', async () => {
   };
   let aChat = 0;
   const { request } = harness({
-    [KEY_A]: () => (++aChat === 1 ? quota(headers) : json({ served: KEY_A })),
+    [KEY_A]: (path) => path === '/limits' ? json({ windows: { weekly: { remaining: 0, resets_at: new Date(START + 600_000).toISOString() } } }) : (++aChat === 1 ? quota(headers) : json({ served: KEY_A })),
     [KEY_B]: () => json({ served: KEY_B }),
   });
   const pool = createKeyPool({ keys: [KEY_A, KEY_B], request, now: clock.now });
@@ -173,6 +173,7 @@ test('concurrent responses cannot shorten an active cooldown', async () => {
   });
   const request = async (path, key) => {
     if (key === KEY_B) return json({ served: KEY_B });
+    if (path === '/limits') return json({ windows: { weekly: { remaining: 0 } } });
     aCalls += 1;
     if (aCalls === 1) {
       return quota({
@@ -203,11 +204,11 @@ test('concurrent responses cannot shorten an active cooldown', async () => {
   assert.equal(await served(await pool.complete('{}')), KEY_A);
 });
 
-test('success headers carry a cooldown until reset', async () => {
+test('a successful streaming reservation never cools a key', async () => {
   const clock = makeClock();
   const headers = {
     'x-ccode-limit-5h-remaining': '0',
-    'x-ccode-limit-5h-reset': seconds(START + 30_000),
+    'x-ccode-limit-5h-reset': '2026-12-01T03:43:50.012Z',
   };
   const { request } = harness({
     [KEY_A]: () => json({ served: KEY_A }, 200, headers),
@@ -216,7 +217,7 @@ test('success headers carry a cooldown until reset', async () => {
   const pool = createKeyPool({ keys: [KEY_A, KEY_B], request, now: clock.now });
 
   assert.equal(await served(await pool.complete('{}')), KEY_A);
-  assert.equal(await served(await pool.complete('{}')), KEY_B);
+  assert.equal(await served(await pool.complete('{}')), KEY_A);
 
   clock.advance(30_001);
   assert.equal(await served(await pool.complete('{}')), KEY_A);
@@ -345,7 +346,7 @@ test('all exhausted keys yield a local 429 with nearest Retry-After and no key l
   assert.ok(!text.includes(KEY_B));
   assert.deepEqual(JSON.parse(text), {
     error: {
-      message: 'No upstream key is currently usable.',
+      message: 'No upstream key is currently usable. Earliest quota reset: ' + new Date(START + 60_000).toISOString() + '.',
       type: 'insufficient_quota',
       code: 'insufficient_quota',
     },
@@ -427,6 +428,243 @@ test('passes the exact signal and body, and returns the success object untouched
   assert.equal(calls[0].options.method, 'POST');
   assert.equal(calls[0].options.body, body);
   assert.equal(calls[0].options.headers['content-type'], 'application/json');
+});
+
+test('measured fractional headers and millisecond resets do not treat minute durations as cooldowns', async () => {
+  const clock = makeClock();
+  let count = 0;
+  const reset = START + 60_012;
+  const headers = {
+    'x-ccode-limit-5h-remaining': '1.999937',
+    'x-ccode-limit-5h-reset': new Date(START + 18_000_012).toISOString(),
+    'x-ccode-limit-weekly-remaining': '4.788587',
+    'x-ccode-limit-weekly-reset': '2026-12-07T11:34:55.776Z',
+    'x-ccode-limit-monthly-remaining': '9.788587',
+    'x-ccode-limit-monthly-reset': '2026-12-30T11:34:55.776Z',
+    'x-ratelimit-limit-requests': '30', 'x-ratelimit-remaining-requests': '29',
+    'x-ratelimit-reset-requests': '60s',
+  };
+  const { request } = harness({
+    [KEY_A]: () => json({ served: KEY_A }, 200, ++count === 3 ? {
+      ...headers, 'x-ccode-limit-5h-remaining': '0', 'x-ccode-limit-5h-reset': new Date(reset).toISOString(),
+    } : headers),
+    [KEY_B]: () => json({ served: KEY_B }),
+  });
+  const pool = createKeyPool({ keys: [KEY_A, KEY_B], request, now: clock.now });
+  assert.equal(await served(await pool.complete('{}')), KEY_A);
+  assert.equal(await served(await pool.complete('{}')), KEY_A);
+  assert.equal(await served(await pool.complete('{}')), KEY_A);
+  clock.advance(60_000);
+  assert.equal(await served(await pool.complete('{}')), KEY_A);
+  clock.advance(12);
+  assert.equal(await served(await pool.complete('{}')), KEY_A);
+});
+
+test('measured limits windows allow unused windows and select free-tier credit resets', async () => {
+  const clock = makeClock();
+  const windows = {
+    five_hour: { used: 0, limit: 2, remaining: 2, percent: 0, resets_at: null },
+    weekly: { used: 0.21135, limit: 5, remaining: 4.78865, percent: 4, resets_at: '2026-12-07T11:34:55.776Z' },
+    monthly: { used: 0.21135, limit: 10, remaining: 9.78865, percent: 2, resets_at: '2026-12-30T11:34:55.776Z' },
+  };
+  let count = 0;
+  const { request } = harness({
+    [KEY_A]: (path) => path === '/limits' ? json({
+      plan: 'free', windows, models: {}, limited: null,
+      tiers: {
+        free: { plan: 'free', windows: { ...windows, weekly: {
+          used: 5, limit: 5, remaining: 0, percent: 100, resets_at: new Date(START + 120_776).toISOString(),
+        } }, models: {}, limited: null },
+        paid: null, topup: { plan: 'topup' },
+      },
+    }) : ++count === 1 ? quota() : json({ served: KEY_A }),
+    [KEY_B]: () => json({ served: KEY_B }),
+  });
+  const pool = createKeyPool({ keys: [KEY_A, KEY_B], request, now: clock.now });
+  assert.equal(await served(await pool.complete('{}')), KEY_B);
+  clock.advance(120_775);
+  assert.equal(await served(await pool.complete('{}')), KEY_B);
+  clock.advance(1);
+  assert.equal(await served(await pool.complete('{}')), KEY_A);
+});
+
+for (const [status, code, message, headers] of [
+  [403, 'model_unavailable', 'Qwen 4 Max is temporarily unavailable. Please use another model for now.', {}],
+  [429, 'concurrency_limit_exceeded', 'Too many concurrent requests (limit 4).', {
+    'retry-after': '1', 'x-ratelimit-limit-requests': '30', 'x-ratelimit-remaining-requests': '25', 'x-ratelimit-reset-requests': '60s',
+  }],
+]) {
+  test(`${code} is terminal with no rotation, limits lookup or cooldown`, async () => {
+    const clock = makeClock();
+    const body = { error: { message, type: status === 403 ? 'permission_error' : 'rate_limit_error', code } };
+    const { request, calls } = harness({ [KEY_A]: () => json(body, status, headers), [KEY_B]: () => json({ served: KEY_B }) });
+    const pool = createKeyPool({ keys: [KEY_A, KEY_B], request, now: clock.now });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const answer = await pool.complete('{}');
+      assert.equal(answer.status, status);
+      assert.deepEqual(await answer.json(), body);
+      assert.equal(answer.headers.get('retry-after'), headers['retry-after'] ?? null);
+    }
+    assert.deepEqual(calls.map(({ key, path }) => [key, path]), [
+      [KEY_A, '/chat/completions'], [KEY_A, '/chat/completions'],
+    ]);
+  });
+}
+
+function reservationPool(check, single = false) {
+  const clock = makeClock();
+  const reset = START + 14637_000;
+  let first = true;
+  const { request, calls } = harness({
+    [KEY_A]: (path) => {
+      if (path === '/limits') return check();
+      if (!first) return json({ served: KEY_A });
+      first = false;
+      return quota({ 'x-ccode-limit-5h-remaining': '0', 'x-ccode-limit-5h-reset': new Date(reset).toISOString() });
+    },
+    [KEY_B]: () => json({ served: KEY_B }),
+  });
+  return { clock, reset, calls, pool: createKeyPool({ keys: single ? [KEY_A] : [KEY_A, KEY_B], request, now: clock.now }) };
+}
+
+test('temporary stream reservation is rechecked after a minute and credits release the key', async () => {
+  const box = reservationPool(() => json({ windows: {
+    five_hour: { remaining: 1.94525, resets_at: null }, weekly: { remaining: 4.7 }, monthly: { remaining: 9.7 },
+  } }));
+  assert.equal(await served(await box.pool.complete('{}')), KEY_B);
+  box.clock.advance(59_999);
+  assert.equal(await served(await box.pool.complete('{}')), KEY_B);
+  assert.equal(box.calls.filter(({ path }) => path === '/limits').length, 0);
+  box.clock.advance(1);
+  assert.equal(await served(await box.pool.complete('{}')), KEY_A);
+  assert.equal(box.calls.filter(({ path }) => path === '/limits').length, 1);
+});
+
+test('still-exhausted rechecks retain the cooldown, extend resets and wait another minute', async () => {
+  const later = START + 20_000_000;
+  const box = reservationPool(() => json({ windows: { five_hour: { remaining: 0, resets_at: new Date(later).toISOString() } } }), true);
+  const initial = await box.pool.complete('{}');
+  assert.equal(initial.headers.get('retry-after'), '60');
+  assert.ok((await initial.json()).error.message.includes(new Date(box.reset).toISOString()));
+  box.clock.advance(60_000);
+  const rechecked = await box.pool.complete('{}');
+  assert.equal(rechecked.status, 429);
+  assert.equal(rechecked.headers.get('retry-after'), '60');
+  assert.ok((await rechecked.json()).error.message.includes(new Date(later).toISOString()));
+  await box.pool.complete('{}');
+  box.clock.advance(59_999);
+  await box.pool.complete('{}');
+  assert.equal(box.calls.filter(({ path }) => path === '/limits').length, 1);
+  box.clock.advance(1);
+  await box.pool.complete('{}');
+  assert.equal(box.calls.filter(({ path }) => path === '/limits').length, 2);
+});
+
+for (const [label, check] of [
+  ['HTTP error', () => json({}, 503)],
+  ['network error', () => { throw new Error('offline'); }],
+  ['invalid JSON', () => new Response('junk')],
+  ['missing windows', () => json({})],
+  ['unknown remaining', () => json({ windows: { five_hour: {} } })],
+]) {
+  test('a failed limits recheck (' + label + ') keeps cooldown and is throttled', async () => {
+    const box = reservationPool(check);
+    await box.pool.complete('{}');
+    box.clock.advance(60_000);
+    assert.equal(await served(await box.pool.complete('{}')), KEY_B);
+    await box.pool.complete('{}');
+    assert.equal(box.calls.filter(({ path }) => path === '/limits').length, 1);
+    box.clock.advance(60_000);
+    await box.pool.complete('{}');
+    assert.equal(box.calls.filter(({ path }) => path === '/limits').length, 2);
+  });
+}
+
+test('concurrent requests share one per-key limits recheck', async () => {
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  const box = reservationPool(() => pending);
+  await box.pool.complete('{}');
+  box.clock.advance(60_000);
+  const first = box.pool.complete('{}');
+  const second = box.pool.complete('{}');
+  assert.equal(box.calls.filter(({ path }) => path === '/limits').length, 1);
+  release(json({ windows: { five_hour: { remaining: 1.94504 } } }));
+  assert.equal(await served(await first), KEY_A);
+  assert.equal(await served(await second), KEY_A);
+});
+
+test('a hanging shared limits check times out once and aborted waiters leave immediately', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const box = reservationPool(() => new Promise(() => {}));
+  await box.pool.complete('{}');
+  box.clock.advance(60_000);
+  const healthy = box.pool.complete('{}');
+  const controller = new AbortController();
+  const waiting = box.pool.complete('{}', { signal: controller.signal });
+  const rejected = assert.rejects(waiting, /client gone/);
+  controller.abort(new Error('client gone'));
+  await rejected;
+  const already = new AbortController();
+  already.abort(new Error('already gone'));
+  await assert.rejects(box.pool.complete('{}', { signal: already.signal }), /already gone/);
+  assert.equal(box.calls.filter(({ path }) => path === '/limits').length, 1);
+  box.clock.advance(15_000);
+  t.mock.timers.tick(15_000);
+  assert.equal(await served(await healthy), KEY_B);
+  await box.pool.complete('{}');
+  assert.equal(box.calls.filter(({ path }) => path === '/limits').length, 1);
+});
+
+test('quota-error limits lookup is bounded by the same timeout', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const clock = makeClock();
+  let limitCalls = 0;
+  const pool = createKeyPool({ keys: [KEY_A, KEY_B], now: clock.now, request: async (path, key) => {
+    if (path === '/limits') { limitCalls++; return new Promise(() => {}); }
+    if (key === KEY_A) return quota({ 'retry-after': '14637' });
+    return json({ served: KEY_B });
+  } });
+  const pending = pool.complete('{}');
+  // Flush response-body parsing before advancing its lookup timer.
+  for (let i = 0; i < 20 && !limitCalls; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(limitCalls, 1);
+  t.mock.timers.tick(15_000);
+  assert.equal(await served(await pending), KEY_B);
+});
+
+test('an old credits-available recheck cannot clear a newer in-flight quota error', async () => {
+  const clock = makeClock();
+  let chats = 0;
+  let finishChat;
+  let finishCheck;
+  const lateChat = new Promise((resolve) => { finishChat = resolve; });
+  const lateCheck = new Promise((resolve) => { finishCheck = resolve; });
+  const headers = { 'x-ccode-limit-5h-remaining': '0', 'x-ccode-limit-5h-reset': new Date(START + 600_000).toISOString() };
+  const { request, calls } = harness({
+    [KEY_A]: (path) => path === '/limits' ? lateCheck : ++chats === 1 ? lateChat : quota(headers),
+    [KEY_B]: () => json({ served: KEY_B }),
+  });
+  const pool = createKeyPool({ keys: [KEY_A, KEY_B], request, now: clock.now });
+  const inflight = pool.complete('{}');
+  assert.equal(await served(await pool.complete('{}')), KEY_B);
+  clock.advance(60_000);
+  const rechecking = pool.complete('{}');
+  assert.equal(calls.filter(({ path }) => path === '/limits').length, 1);
+  finishChat(quota(headers));
+  assert.equal(await served(await inflight), KEY_B);
+  finishCheck(json({ windows: { five_hour: { remaining: 1.94 } } }));
+  assert.equal(await served(await rechecking), KEY_B);
+  assert.equal(await served(await pool.complete('{}')), KEY_B);
+  assert.equal(chats, 2);
+});
+
+test('reaching the reset ends a cooldown without asking limits', async () => {
+  const box = reservationPool(() => { throw new Error('must not check'); });
+  await box.pool.complete('{}');
+  box.clock.advance(14637_000);
+  assert.equal(await served(await box.pool.complete('{}')), KEY_A);
+  assert.equal(box.calls.filter(({ path }) => path === '/limits').length, 0);
 });
 
 test('an oversized never-closing error body is bounded and does not hang', async () => {

@@ -8,7 +8,7 @@
     "ccode-kit": "src/cli.mjs"
   },
   "scripts": {
-    "test": "node --test test/cli.test.mjs test/proxy.test.mjs test/key-pool.test.mjs"
+    "test": "node --test test/*.test.mjs"
   },
   "files": [
     "src"

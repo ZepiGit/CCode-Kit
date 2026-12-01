@@ -2,7 +2,7 @@ import http from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { createKeyPool } from './key-pool.mjs';
+import { createKeyPool, limitWindows } from './key-pool.mjs';
 
 const BASE = 'https://api.ccode.si/v1';
 const MAX_BODY = 16 * 1024 * 1024;
@@ -16,6 +16,7 @@ const KNOWN_CODES = new Set([
   'insufficient_quota',
   'plan_required',
   'model_not_allowed',
+  'model_unavailable',
   'model_not_found',
   'usage_limit_reached',
   'rate_limit_exceeded',
@@ -84,7 +85,7 @@ function codeOf(text) {
   }
 }
 
-async function fetchCatalog(key, request) {
+async function fetchJSON(path, key, request) {
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -93,7 +94,7 @@ async function fetchCatalog(key, request) {
   }, DISCOVERY_TIMEOUT_MS);
   timer.unref?.();
   try {
-    const response = await request('/models', key, {
+    const response = await request(path, key, {
       signal: controller.signal,
       headers: { accept: 'application/json' },
     });
@@ -104,12 +105,12 @@ async function fetchCatalog(key, request) {
     try {
       body = JSON.parse(text);
     } catch {
-      return { failure: { status: response.status, code: 'invalid_catalog' } };
+      return { failure: { status: response.status, code: path === '/models' ? 'invalid_catalog' : 'invalid_response' } };
     }
-    if (typeof body !== 'object' || body === null || !Array.isArray(body.data)) {
-      return { failure: { status: response.status, code: 'invalid_catalog' } };
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+      return { failure: { status: response.status, code: path === '/models' ? 'invalid_catalog' : 'invalid_response' } };
     }
-    return { key, rows: body.data };
+    return { body };
   } catch {
     return { failure: { code: timedOut ? 'timeout' : 'network_error' } };
   } finally {
@@ -117,30 +118,115 @@ async function fetchCatalog(key, request) {
   }
 }
 
-async function snapshotModels(keys, request) {
+async function fetchCatalog(key, request) {
+  const result = await fetchJSON('/models', key, request);
+  if (result.failure) return result;
+  if (!Array.isArray(result.body.data)) return { failure: { status: 200, code: 'invalid_catalog' } };
+  return { key, rows: result.body.data };
+}
+
+export async function keyStatus(key, { fetcher = fetch, now = Date.now } = {}) {
+  const request = makeRequest(fetcher);
+  const results = await Promise.all(['/key', '/limits'].map((path) => fetchJSON(path, key, request)));
+  const failures = results.flatMap((result, index) => result.failure ? [{ path: index === 0 ? '/key' : '/limits', ...result.failure }] : []);
+  const [details, limits] = results.map((result) => result.body ?? {});
+  const status = { ok: failures.length < 2, ...(failures.length && { failures }) };
+  const plan = details.plan ?? limits.plan;
+  if (typeof plan === 'string' && plan) status.plan = plan;
+  const expiresAt = Date.parse(details.expires_at);
+  if (Number.isFinite(expiresAt)) {
+    status.expiresAt = new Date(expiresAt).toISOString();
+    const remaining = expiresAt - now();
+    if (remaining <= 0) status.expired = true;
+    else if (remaining <= 7 * 86400_000) status.expiresInDays = Math.ceil(remaining / 86400_000);
+  }
+  status.rateLimits = {};
+  for (const name of ['requests_per_minute', 'tokens_per_minute', 'concurrent_requests']) {
+    const value = details.rate_limits?.[name];
+    if (typeof value === 'number' && Number.isFinite(value)) status.rateLimits[name] = value;
+  }
+  const windows = limitWindows(limits);
+  status.windows = [];
+  for (const name of ['five_hour', 'weekly', 'monthly']) {
+    const window = windows[name] ?? (name === 'five_hour' ? windows['5h'] : undefined);
+    if (!window || typeof window !== 'object') continue;
+    const entry = { name };
+    for (const field of ['used', 'limit', 'remaining']) {
+      if (typeof window[field] === 'number' && Number.isFinite(window[field])) entry[field] = window[field];
+    }
+    if (window.resets_at === null) entry.resetsAt = null;
+    else if (typeof window.resets_at === 'string' && Number.isFinite(Date.parse(window.resets_at))) {
+      entry.resetsAt = new Date(window.resets_at).toISOString();
+    }
+    if (entry.remaining <= 0) entry.usedUp = true;
+    status.windows.push(entry);
+  }
+  return status;
+}
+
+function isFreeModel(row) {
+  return typeof row === 'object' && row !== null && typeof row.id === 'string' && row.id.endsWith('-free');
+}
+
+// A 4xx answer (other than the timeout and rate-limit statuses) means CCode refused the key,
+// which waiting does not change.
+function isRejection({ status }) {
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
+async function snapshotModels(keys, request, previous = new Map(), rejected = new Set()) {
   const results = await Promise.all(keys.map((key) => fetchCatalog(key, request)));
-  const models = new Map();
+  const catalogs = new Map(previous);
   const failures = new Set();
   let succeeded = 0;
-  for (const result of results) {
+  for (const [index, result] of results.entries()) {
     if (result.failure) {
+      if (isRejection(result.failure)) rejected.add(keys[index]);
+      else rejected.delete(keys[index]);
       const { status, code } = result.failure;
       failures.add(`${status ? `HTTP ${status}` : 'request failed'}${code ? ` (${code})` : ''}`);
       continue;
     }
     succeeded++;
-    for (const row of result.rows) {
-      if (typeof row !== 'object' || row === null) continue;
-      if (typeof row.id !== 'string' || !row.id.endsWith('-free')) continue;
-      const entry = models.get(row.id);
-      if (entry) entry.keys.add(result.key);
-      else models.set(row.id, { row, keys: new Set([result.key]) });
-    }
+    rejected.delete(result.key);
+    catalogs.set(result.key, result.rows.filter(isFreeModel));
   }
   if (succeeded === 0) {
-    throw new Error(`model discovery failed for all ${keys.length} key(s): ${[...failures].join(', ')}`);
+    throw Object.assign(
+      new Error(`model discovery failed for all ${keys.length} key(s): ${[...failures].join(', ')}`),
+      { permanent: results.every((result) => isRejection(result.failure)) },
+    );
   }
-  return { models, failedKeyCount: keys.length - succeeded };
+  const models = new Map();
+  for (const key of keys) {
+    for (const row of catalogs.get(key) ?? []) {
+      const entry = models.get(row.id);
+      if (entry) entry.keys.add(key);
+      else models.set(row.id, { row, keys: new Set([key]) });
+    }
+  }
+  return { models, catalogs, failedKeyCount: keys.length - succeeded };
+}
+
+// The same catalog snapshot startProxy serves, without starting a server.
+export async function discoverModels(keys, { fetcher = fetch } = {}) {
+  const { models, failedKeyCount } = await snapshotModels(keys, makeRequest(fetcher));
+  return { models: [...models.values()].map((entry) => entry.row), failedKeyCount };
+}
+
+// `status` is set only when CCode answered with an HTTP error; a network error, a timeout or an
+// unusable 2xx answer leaves it out, so callers can tell "rejected" from "could not be checked".
+export async function checkKey(key, { fetcher = fetch } = {}) {
+  const result = await fetchCatalog(key, makeRequest(fetcher));
+  if (result.failure) {
+    const { status, code } = result.failure;
+    return {
+      ok: false,
+      ...(status >= 400 && { status }),
+      ...(typeof code === 'string' && { code }),
+    };
+  }
+  return { ok: true, modelCount: new Set(result.rows.filter(isFreeModel).map((row) => row.id)).size };
 }
 
 function authorized(header, expectedDigest) {
@@ -256,9 +342,11 @@ async function sendUpstreamError(upstream, res) {
       ? 'The upstream provider rejected the configured API key (upstream_invalid_api_key).'
       : code === 'plan_required'
         ? 'The upstream provider requires an authorized plan or API access for this model (plan_required).'
-        : code
-          ? `Upstream provider denied the request (${code}).`
-          : `Upstream provider returned HTTP ${status}.`;
+        : code === 'model_unavailable'
+          ? 'This model is temporarily unavailable at CCode. Please use another model.'
+          : code
+            ? `Upstream provider denied the request (${code}).`
+            : `Upstream provider returned HTTP ${status}.`;
   sendError(
     res,
     status,
@@ -267,15 +355,33 @@ async function sendUpstreamError(upstream, res) {
   );
 }
 
-export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch } = {}) {
+export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch, now = Date.now } = {}) {
   if (!Array.isArray(keys) || keys.length === 0 || keys.some((key) => typeof key !== 'string' || key === '')) {
     throw new TypeError('keys must be a non-empty array of non-empty strings');
   }
   if (typeof proxyKey !== 'string' || proxyKey === '') throw new TypeError('proxyKey must be a non-empty string');
 
   const request = makeRequest(fetcher);
-  const { models, failedKeyCount } = await snapshotModels(keys, request);
-  const pool = createKeyPool({ keys, request });
+  let lastAttempt = now();
+  const rejected = new Set();
+  let { models, catalogs, failedKeyCount } = await snapshotModels(keys, request, new Map(), rejected);
+  const modelCount = models.size;
+  let lastSuccess = now();
+  let refreshing;
+  const refresh = () => {
+    if (refreshing) return refreshing;
+    lastAttempt = now();
+    refreshing = snapshotModels(keys, request, catalogs, rejected).then((snapshot) => {
+      models = snapshot.models;
+      catalogs = snapshot.catalogs;
+      lastSuccess = now();
+    }).catch(() => {}).finally(() => { refreshing = undefined; });
+    return refreshing;
+  };
+  const refreshStale = () => {
+    if (now() - lastSuccess > 3600_000 && now() - lastAttempt > 60_000) void refresh();
+  };
+  const pool = createKeyPool({ keys, request, now });
   const expectedDigest = createHash('sha256').update(proxyKey).digest();
 
   async function handleChat(req, res) {
@@ -298,19 +404,24 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch 
     if (typeof body !== 'object' || body === null || Array.isArray(body) || typeof body.model !== 'string') {
       return sendError(res, 400, { message: 'You must provide a model parameter', code: 'invalid_request' });
     }
-    if (models.size === 0) return noModels(res);
-    const entry = models.get(body.model);
-    if (!entry) return modelNotFound(res);
-
     const controller = new AbortController();
     const onClose = () => {
       if (!res.writableEnded) controller.abort();
     };
     res.on('close', onClose);
     try {
+      if (!models.has(body.model) && (refreshing || now() - lastAttempt > 60_000)) await refresh();
+      if (res.destroyed || controller.signal.aborted) return;
+      if (models.has(body.model) && keys.some((key) => !catalogs.has(key) && !rejected.has(key)) && now() - lastAttempt > 60_000) void refresh();
+      if (models.size === 0) return noModels(res);
+      const entry = models.get(body.model);
+      if (!entry) return modelNotFound(res);
       const upstream = await pool.complete(raw, { signal: controller.signal, allowedKeys: entry.keys });
       if (upstream.ok) await pipeUpstream(upstream, res);
-      else await sendUpstreamError(upstream, res);
+      else if (pool.isLocalError(upstream)) {
+        const retryAfter = upstream.headers.get('retry-after');
+        sendJSON(res, upstream.status, await upstream.json(), retryAfter ? { 'retry-after': retryAfter } : {});
+      } else await sendUpstreamError(upstream, res);
     } catch {
       if (res.headersSent || controller.signal.aborted) {
         res.destroy();
@@ -334,6 +445,7 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch 
     }
     if (pathname === '/v1/models') {
       if (req.method !== 'GET') return methodNotAllowed(res, 'GET');
+      refreshStale();
       return sendJSON(res, 200, { object: 'list', data: [...models.values()].map((entry) => entry.row) });
     }
     if (pathname.startsWith('/v1/models/')) {
@@ -344,6 +456,7 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch 
       } catch {
         return sendError(res, 400, { message: 'Bad model id', code: 'invalid_request' });
       }
+      refreshStale();
       const entry = models.get(id);
       if (!entry) return modelNotFound(res);
       return sendJSON(res, 200, entry.row);
@@ -372,7 +485,7 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch 
       resolve();
     });
   });
-  server.modelCount = models.size;
+  server.modelCount = modelCount;
   server.failedKeyCount = failedKeyCount;
   return server;
 }

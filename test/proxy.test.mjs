@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { startProxy } from '../src/proxy.mjs';
+import { checkKey, discoverModels, keyStatus, startProxy } from '../src/proxy.mjs';
 
 const PROXY_KEY = 'local-proxy-secret';
 const KEYS = ['key-one', 'key-two'];
@@ -10,11 +10,15 @@ const auth = { authorization: `Bearer ${PROXY_KEY}` };
 const row = (id, overrides = {}) => ({
   id,
   object: 'model',
-  owned_by: 'ccode',
+  created: 1791222860,
+  owned_by: 'gateway',
+  display_name: id,
+  description: null,
+  ...(id.endsWith('-free') && { free: true }),
   context_window: 131072,
   max_output_tokens: 8192,
-  pricing: { input: 0, output: 0, unit: 'per_1m_tokens', currency: 'USD' },
-  capabilities: { streaming: true, tools: true, vision: false, structured_output: { json: true } },
+  pricing: { unit: 'credits per 1M tokens', input: 0.15, output: 0.5, reasoning: 0.5, cache_read: 0.03, cache_write: null, long_context: null },
+  capabilities: { reasoning: null },
   ...overrides,
 });
 
@@ -27,10 +31,7 @@ const FREE = [
   row('kimi-k2.5-free'),
   row('minimax-m3-free'),
 ];
-const PAID = row('ccode-v4.1-pro', {
-  pricing: { input: 1.5, output: 4, unit: 'per_1m_tokens', currency: 'USD' },
-  capabilities: { streaming: true, tools: false },
-});
+const PAID = row('ccode-v4.1-pro');
 const CATALOGS = {
   'key-one': { body: { object: 'list', data: [...FREE, PAID] } },
   'key-two': { body: { object: 'list', data: FREE.slice(0, 3) } },
@@ -62,9 +63,9 @@ function makeFetch(catalogs, chat) {
   return { fetcher, calls };
 }
 
-async function launch(t, catalogs = CATALOGS, chat) {
+async function launch(t, catalogs = CATALOGS, chat, options = {}) {
   const { fetcher, calls } = makeFetch(catalogs, chat);
-  const server = await startProxy({ keys: KEYS, proxyKey: PROXY_KEY, port: 0, fetcher });
+  const server = await startProxy({ keys: KEYS, proxyKey: PROXY_KEY, port: 0, fetcher, ...options });
   t.after(() => {
     server.closeAllConnections?.();
     return new Promise((resolve) => server.close(resolve));
@@ -446,4 +447,558 @@ test('client disconnect aborts the upstream request', async (t) => {
   }
   assert.equal(upstreamSignal.aborted, true);
   assert.equal(upstreamClosed, true);
+});
+
+test('discoverModels returns the -free rows once each, in catalog order, without the paid ones', async () => {
+  const { fetcher, calls } = makeFetch(CATALOGS);
+  const result = await discoverModels(KEYS, { fetcher });
+
+  assert.deepEqual(result, { models: FREE, failedKeyCount: 0 });
+  assert.equal(calls.models.length, 2);
+  assert.equal(calls.models[0].init.headers['user-agent'], 'Bun/1.4.2');
+  assert.deepEqual(calls.models.map((call) => call.key), KEYS);
+});
+
+test('discoverModels deduplicates across keys, keeps the first row, and skips malformed rows', async () => {
+  const first = row('shared-free', { context_window: 1000 });
+  const second = row('shared-free', { context_window: 2000 });
+  const catalogs = {
+    'key-one': { body: { data: [null, 'text', {}, { id: 5 }, row('only-paid'), first, row('one-free')] } },
+    'key-two': { body: { data: [row('two-free'), second, row('shared-free-extra')] } },
+  };
+  const { fetcher } = makeFetch(catalogs);
+  const { models } = await discoverModels(KEYS, { fetcher });
+
+  assert.deepEqual(models.map((model) => model.id), ['shared-free', 'one-free', 'two-free']);
+  assert.deepEqual(models[0], first);
+});
+
+test('discoverModels counts keys that failed but still serves the others', async () => {
+  const catalogs = {
+    'key-one': { status: 401, body: { error: { code: 'invalid_api_key' } } },
+    'key-two': { body: { data: [...FREE.slice(0, 2), PAID] } },
+  };
+  const { fetcher } = makeFetch(catalogs);
+  const result = await discoverModels(KEYS, { fetcher });
+
+  assert.deepEqual(result.models, FREE.slice(0, 2));
+  assert.equal(result.failedKeyCount, 1);
+});
+
+test('discoverModels fails when every key fails, naming status and code but never a key', async () => {
+  const catalogs = {
+    'key-one': { status: 401, body: { error: { message: 'bad key-one', code: 'invalid_api_key' } } },
+  };
+  const { fetcher } = makeFetch(catalogs);
+  await assert.rejects(discoverModels(['key-one', 'key-two'], { fetcher }), (error) => {
+    assert.match(error.message, /^model discovery failed for all 2 key\(s\): HTTP 401 \(invalid_api_key\)$/);
+    assert.ok(!error.message.includes('key-one') && !error.message.includes('key-two'));
+    return true;
+  });
+
+  const offline = async () => {
+    throw new TypeError('fetch failed');
+  };
+  await assert.rejects(discoverModels(KEYS, { fetcher: offline }), /all 2 key\(s\): request failed \(network_error\)/);
+});
+
+test('checkKey accepts a key and counts only its -free models', async () => {
+  const { fetcher, calls } = makeFetch(CATALOGS);
+  assert.deepEqual(await checkKey('key-one', { fetcher }), { ok: true, modelCount: 7 });
+  assert.deepEqual(await checkKey('key-two', { fetcher }), { ok: true, modelCount: 3 });
+  assert.equal(calls.models[0].init.headers.authorization, 'Bearer key-one');
+  assert.equal(calls.models[0].init.headers['user-agent'], 'Bun/1.4.2');
+
+  const duplicated = makeFetch({ 'key-one': { body: { data: [FREE[0], FREE[0], PAID] } } });
+  assert.deepEqual(await checkKey('key-one', { fetcher: duplicated.fetcher }), { ok: true, modelCount: 1 });
+  const empty = makeFetch({ 'key-one': { body: { data: [] } } });
+  assert.deepEqual(await checkKey('key-one', { fetcher: empty.fetcher }), { ok: true, modelCount: 0 });
+});
+
+test('checkKey reports the status and code when CCode answers with an error', async () => {
+  const { fetcher } = makeFetch({
+    ...CATALOGS,
+    'rejected': { status: 401, body: { error: { code: 'invalid_api_key' } } },
+    'blocked': { status: 403, body: { error: { code: 'sk_live_not_a_known_code' } } },
+    'down': { status: 503, body: { error: { code: 'server_error' } } },
+  });
+
+  assert.deepEqual(await checkKey('rejected', { fetcher }), { ok: false, status: 401, code: 'invalid_api_key' });
+  assert.deepEqual(await checkKey('blocked', { fetcher }), { ok: false, status: 403 });
+  assert.deepEqual(await checkKey('down', { fetcher }), { ok: false, status: 503, code: 'server_error' });
+  assert.deepEqual(await checkKey('unknown-key', { fetcher }), { ok: false, status: 401, code: 'invalid_api_key' });
+});
+
+test('checkKey leaves the status out when CCode gave no usable HTTP answer', async () => {
+  const offline = async () => {
+    throw new TypeError('fetch failed');
+  };
+  const refused = await checkKey('key-one', { fetcher: offline });
+  assert.deepEqual(refused, { ok: false, code: 'network_error' });
+  assert.ok(!('status' in refused));
+
+  const junk = makeFetch({ 'key-one': { body: 'not json' } });
+  assert.deepEqual(await checkKey('key-one', { fetcher: junk.fetcher }), { ok: false, code: 'invalid_catalog' });
+  const shape = makeFetch({ 'key-one': { body: { models: [] } } });
+  assert.deepEqual(await checkKey('key-one', { fetcher: shape.fetcher }), { ok: false, code: 'invalid_catalog' });
+});
+
+test('checkKey gives up on a request that never answers', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const hanging = (url, init) =>
+    new Promise((resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+    });
+  const pending = checkKey('key-one', { fetcher: hanging });
+  t.mock.timers.tick(15_000);
+  assert.deepEqual(await pending, { ok: false, code: 'timeout' });
+});
+
+test('flags a failed discovery as permanent only when every key was refused with a 4xx that waiting cannot fix', async () => {
+  const refused = (status, code) => ({ status, body: { error: { code } } });
+  const both = (spec) => ({ 'key-one': spec, 'key-two': spec });
+  const cases = [
+    ['401 on every key', both(refused(401, 'invalid_api_key')), true],
+    ['401 and 403', { 'key-one': refused(401, 'invalid_api_key'), 'key-two': refused(403, 'plan_required') }, true],
+    ['404', both(refused(404, 'model_not_found')), true],
+    ['408', both(refused(408, 'timeout')), false],
+    ['429', both(refused(429, 'rate_limit_exceeded')), false],
+    ['500', both(refused(500, 'server_error')), false],
+    ['503', both(refused(503, 'overloaded')), false],
+    ['401 and 429', { 'key-one': refused(401, 'invalid_api_key'), 'key-two': refused(429, 'rate_limit_exceeded') }, false],
+    ['401 and 503', { 'key-one': refused(401, 'invalid_api_key'), 'key-two': refused(503, 'server_error') }, false],
+    ['an unusable catalog', both({ body: 'not json' }), false],
+  ];
+  for (const [label, catalogs, permanent] of cases) {
+    const { fetcher } = makeFetch(catalogs);
+    await assert.rejects(discoverModels(KEYS, { fetcher }), (error) => {
+      assert.match(error.message, /^model discovery failed for all 2 key\(s\): /, label);
+      assert.equal(error.permanent, permanent, label);
+      return true;
+    });
+    await assert.rejects(startProxy({ keys: KEYS, proxyKey: PROXY_KEY, port: 0, fetcher }), (error) => {
+      assert.equal(error.permanent, permanent, label);
+      return true;
+    });
+  }
+
+  const { fetcher: inner } = makeFetch({ 'key-one': { status: 401, body: { error: { code: 'invalid_api_key' } } } });
+  const unreachable = async (url, init) => {
+    if (init.headers.authorization === 'Bearer key-two') throw new TypeError('fetch failed');
+    return inner(url, init);
+  };
+  await assert.rejects(discoverModels(KEYS, { fetcher: unreachable }), (error) => error.permanent === false);
+  await assert.rejects(
+    discoverModels(KEYS, { fetcher: async () => Promise.reject(new TypeError('fetch failed')) }),
+    (error) => error.permanent === false,
+  );
+});
+
+const KEY_DETAILS = {
+  id: 'key-id', prefix: 'sk-lg-redacted', plan: 'free',
+  credits: { limit: 0, used: 0, remaining: 0 }, topup_credits: { remaining: 0 },
+  rate_limits: { requests_per_minute: 30, tokens_per_minute: null, concurrent_requests: 4 },
+  expires_at: '2026-12-30T14:08:32.176Z',
+};
+const CREDIT_WINDOWS = {
+  five_hour: { used: 0, limit: 2, remaining: 2, percent: 0, resets_at: null },
+  weekly: { used: 0.21135, limit: 5, remaining: 4.78865, percent: 4, resets_at: '2026-12-07T11:34:55.776Z' },
+  monthly: { used: 0.21135, limit: 10, remaining: 9.78865, percent: 2, resets_at: '2026-12-30T11:34:55.776Z' },
+};
+const LIMIT_DETAILS = {
+  plan: 'free', windows: CREDIT_WINDOWS, models: {}, limited: null,
+  tiers: { free: { plan: 'free', windows: CREDIT_WINDOWS, models: {}, limited: null }, paid: null, topup: { plan: 'topup' } },
+};
+
+function statusFetch(details = KEY_DETAILS, limits = LIMIT_DETAILS) {
+  const calls = [];
+  return {
+    calls,
+    fetcher: async (url, init) => {
+      calls.push({ url, init });
+      return Response.json(url.endsWith('/key') ? details : limits);
+    },
+  };
+}
+
+test('keyStatus normalizes the measured key and limits without exposing key metadata', async () => {
+  const { fetcher, calls } = statusFetch();
+  const status = await keyStatus('private-key', { fetcher, now: () => Date.parse('2026-11-30T00:00:00Z') });
+  assert.deepEqual(status, {
+    ok: true, plan: 'free', expiresAt: KEY_DETAILS.expires_at,
+    rateLimits: { requests_per_minute: 30, concurrent_requests: 4 },
+    windows: [
+      { name: 'five_hour', used: 0, limit: 2, remaining: 2, resetsAt: null },
+      { name: 'weekly', used: 0.21135, limit: 5, remaining: 4.78865, resetsAt: CREDIT_WINDOWS.weekly.resets_at },
+      { name: 'monthly', used: 0.21135, limit: 10, remaining: 9.78865, resetsAt: CREDIT_WINDOWS.monthly.resets_at },
+    ],
+  });
+  assert.deepEqual(calls.map(({ url }) => new URL(url).pathname), ['/v1/key', '/v1/limits']);
+  for (const { init } of calls) {
+    assert.equal(init.headers.authorization, 'Bearer private-key');
+    assert.equal(init.headers['user-agent'], 'Bun/1.4.2');
+    assert.equal(init.redirect, 'error');
+    assert.ok(init.signal instanceof AbortSignal);
+  }
+});
+
+test('keyStatus prefers free windows, marks used-up and expired or expiring keys, and omits missing fields', async () => {
+  const limits = {
+    ...LIMIT_DETAILS,
+    windows: { five_hour: { used: 900, limit: 1000, remaining: 100 } },
+    tiers: { free: { windows: { five_hour: { used: 2, limit: 2, remaining: 0, resets_at: null } } } },
+  };
+  const { fetcher } = statusFetch(KEY_DETAILS, limits);
+  const expired = await keyStatus('key', { fetcher, now: () => Date.parse('2026-12-31T00:00:00Z') });
+  assert.equal(expired.expired, true);
+  assert.equal(expired.expiresInDays, undefined);
+  assert.deepEqual(expired.windows, [{ name: 'five_hour', used: 2, limit: 2, remaining: 0, resetsAt: null, usedUp: true }]);
+  const expiring = await keyStatus('key', { fetcher, now: () => Date.parse('2026-12-24T14:08:32.177Z') });
+  assert.equal(expiring.expiresInDays, 6);
+  assert.equal(expiring.expired, undefined);
+  const missing = statusFetch({}, { windows: { weekly: { used: 1 } } });
+  assert.deepEqual(await keyStatus('key', { fetcher: missing.fetcher }), {
+    ok: true, rateLimits: {}, windows: [{ name: 'weekly', used: 1 }],
+  });
+});
+
+test('keyStatus safely reports failed, invalid, oversized and timed-out responses', async (t) => {
+  const rejected = async () => Response.json({ error: { code: 'invalid_api_key', message: 'secret' } }, { status: 401 });
+  const failures = (failure) => ['/key', '/limits'].map((path) => ({ path, ...failure }));
+  assert.deepEqual(await keyStatus('key', { fetcher: rejected }), {
+    ok: false, failures: failures({ status: 401, code: 'invalid_api_key' }), rateLimits: {}, windows: [],
+  });
+  const offline = async () => { throw new Error('secret'); };
+  assert.deepEqual(await keyStatus('key', { fetcher: offline }), {
+    ok: false, failures: failures({ code: 'network_error' }), rateLimits: {}, windows: [],
+  });
+  const partial = async (url) => url.endsWith('/key') ? Response.json(KEY_DETAILS) : new Response('junk');
+  assert.deepEqual(await keyStatus('key', { fetcher: partial, now: () => 0 }), {
+    ok: true, plan: 'free', expiresAt: KEY_DETAILS.expires_at,
+    rateLimits: { requests_per_minute: 30, concurrent_requests: 4 }, windows: [],
+    failures: [{ path: '/limits', status: 200, code: 'invalid_response' }],
+  });
+  const onlyLimits = async (url) => url.endsWith('/key') ? rejected() : Response.json(LIMIT_DETAILS);
+  const available = await keyStatus('key', { fetcher: onlyLimits });
+  assert.equal(available.ok, true);
+  assert.equal(available.plan, 'free');
+  assert.equal(available.windows.length, 3);
+  assert.deepEqual(available.failures, [{ path: '/key', status: 401, code: 'invalid_api_key' }]);
+  assert.deepEqual(await keyStatus('key', { fetcher: async () => new Response('x'.repeat(1024 * 1024 + 1)) }), {
+    ok: false, failures: failures({ status: 200, code: 'response_too_large' }), rateLimits: {}, windows: [],
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = keyStatus('key', { fetcher: (url, { signal }) => new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(new Error('aborted')));
+  }) });
+  t.mock.timers.tick(15_000);
+  assert.deepEqual(await pending, { ok: false, failures: failures({ code: 'timeout' }), rateLimits: {}, windows: [] });
+});
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function refreshingProxy(t, initial = CATALOGS) {
+  let at = 0;
+  let catalogs = initial;
+  let gate;
+  let started;
+  const inner = makeFetch(initial);
+  const models = [];
+  const fetcher = async (url, init) => {
+    if (!url.endsWith('/models')) return inner.fetcher(url, init);
+    models.push(init.headers.authorization);
+    started?.resolve();
+    if (gate) await gate.promise;
+    return makeFetch(catalogs).fetcher(url, init);
+  };
+  const proxy = await launch(t, initial, undefined, { fetcher, now: () => at });
+  return {
+    ...proxy, models, chats: inner.calls.chat,
+    advance: (ms) => { at += ms; },
+    update: (next) => { catalogs = next; },
+    hold() { gate = deferred(); started = deferred(); return started.promise; },
+    release() { gate.resolve(); gate = undefined; },
+    chat: (model) => fetch(`${proxy.base}/v1/chat/completions`, { method: 'POST', headers: auth, body: chatBody(model) }),
+    list: () => fetch(`${proxy.base}/v1/models`, { headers: auth }),
+  };
+}
+
+test('an unknown model awaits a single refresh and retries at most once per minute', async (t) => {
+  const proxy = await refreshingProxy(t);
+  const added = row('new-free', { context_window: 999 });
+  proxy.update({ 'key-one': { body: { data: [added] } }, 'key-two': { body: { data: [] } } });
+  proxy.advance(60_000);
+  assert.equal((await proxy.chat(added.id)).status, 404);
+  assert.equal(proxy.models.length, 2);
+  proxy.advance(1);
+  const started = proxy.hold();
+  const first = proxy.chat(added.id);
+  await started;
+  const second = proxy.chat(added.id);
+  // The list remains responsive while the awaited chat refresh is held.
+  const during = await (await proxy.list()).json();
+  assert.deepEqual(during.data, FREE);
+  proxy.release();
+  assert.equal((await first).status, 200);
+  assert.equal((await second).status, 200);
+  assert.equal(proxy.models.length, 4);
+  assert.deepEqual(proxy.chats.map(({ key }) => key), ['key-one', 'key-one']);
+  assert.deepEqual((await (await proxy.list()).json()).data, [added]);
+  assert.equal(proxy.server.modelCount, 7);
+  assert.equal(proxy.server.failedKeyCount, 0);
+  assert.equal((await proxy.chat(FREE[0].id)).status, 404);
+  proxy.advance(60_000);
+  assert.equal((await proxy.chat('missing-free')).status, 404);
+  assert.equal(proxy.models.length, 4);
+  proxy.advance(1);
+  assert.equal((await proxy.chat('missing-free')).status, 404);
+  assert.equal(proxy.models.length, 6);
+});
+
+test('an in-flight chat keeps its allowed keys when refresh removes the model', async (t) => {
+  let at = 0;
+  const catalogs = {
+    'key-one': { body: { data: [FREE[0]] } },
+    'key-two': { body: { data: [FREE[0]] } },
+  };
+  const began = deferred();
+  const finish = deferred();
+  const { base, calls } = await launch(t, catalogs, async () => {
+    began.resolve();
+    await finish.promise;
+    return Response.json({ content: 'original response' });
+  }, { now: () => at });
+  const pending = fetch(base + '/v1/chat/completions', { method: 'POST', headers: auth, body: chatBody(FREE[0].id) });
+  await began.promise;
+  at = 60_001;
+  catalogs['key-one'] = { body: { data: [row('replacement-free')] } };
+  catalogs['key-two'] = { body: { data: [] } };
+  const missing = await fetch(base + '/v1/chat/completions', { method: 'POST', headers: auth, body: chatBody('missing-free') });
+  assert.equal(missing.status, 404);
+  const list = await (await fetch(base + '/v1/models', { headers: auth })).json();
+  assert.deepEqual(list.data.map(({ id }) => id), ['replacement-free']);
+  finish.resolve();
+  const answer = await pending;
+  assert.equal(answer.status, 200);
+  assert.deepEqual(await answer.json(), { content: 'original response' });
+  assert.deepEqual(calls.chat.map(({ key }) => key), ['key-one']);
+});
+
+test('a failed refresh changes nothing and is still throttled', async (t) => {
+  const proxy = await refreshingProxy(t);
+  proxy.update({});
+  proxy.advance(60_001);
+  assert.equal((await proxy.chat('missing-free')).status, 404);
+  assert.deepEqual((await (await proxy.list()).json()).data, FREE);
+  assert.equal((await proxy.chat(FREE[0].id)).status, 200);
+  assert.equal((await proxy.chat('other-free')).status, 404);
+  assert.equal(proxy.models.length, 4);
+});
+
+test('refresh preserves failed keys, updates metadata and allows a startup-failed key to join', async (t) => {
+  const initial = { 'key-one': { body: { data: [FREE[0]] } } };
+  const proxy = await refreshingProxy(t, initial);
+  const added = row('second-key-free');
+  proxy.update({ 'key-two': { body: { data: [added] } } });
+  proxy.advance(60_001);
+  assert.equal((await proxy.chat(added.id)).status, 200);
+  assert.equal((await proxy.chat(FREE[0].id)).status, 200);
+  assert.deepEqual(proxy.chats.map(({ key }) => key), ['key-two', 'key-one']);
+  assert.deepEqual((await (await proxy.list()).json()).data, [FREE[0], added]);
+  assert.equal(proxy.server.modelCount, 1);
+  assert.equal(proxy.server.failedKeyCount, 1);
+  const updated = row(added.id, { display_name: 'Updated model' });
+  proxy.update({ 'key-one': { body: { data: [] } }, 'key-two': { body: { data: [updated] } } });
+  proxy.advance(60_001);
+  assert.equal((await proxy.chat('missing-free')).status, 404);
+  assert.deepEqual((await (await proxy.list()).json()).data, [updated]);
+});
+
+test('stale list and detail requests answer immediately and share a background refresh', async (t) => {
+  const proxy = await refreshingProxy(t);
+  proxy.advance(3600_000);
+  await proxy.list();
+  assert.equal(proxy.models.length, 2);
+  proxy.advance(1);
+  const added = row('background-free');
+  proxy.update({ 'key-one': { body: { data: [added] } }, 'key-two': { body: { data: [] } } });
+  const started = proxy.hold();
+  const listed = await proxy.list();
+  await started;
+  assert.deepEqual((await listed.json()).data, FREE);
+  const detail = await fetch(`${proxy.base}/v1/models/${FREE[0].id}`, { headers: auth });
+  assert.deepEqual(await detail.json(), FREE[0]);
+  assert.equal(proxy.models.length, 4);
+  const waiting = proxy.chat(added.id);
+  proxy.release();
+  assert.equal((await waiting).status, 200);
+  assert.deepEqual((await (await proxy.list()).json()).data, [added]);
+  assert.equal(proxy.models.length, 4);
+});
+
+test('a stale detail triggers refresh and background failure leaves the catalog usable', async (t) => {
+  const proxy = await refreshingProxy(t);
+  proxy.advance(3600_001);
+  proxy.update({});
+  const started = proxy.hold();
+  const detail = await fetch(`${proxy.base}/v1/models/${FREE[0].id}`, { headers: auth });
+  await started;
+  assert.deepEqual(await detail.json(), FREE[0]);
+  const waiting = proxy.chat('missing-free');
+  proxy.release();
+  assert.equal((await waiting).status, 404);
+  assert.equal((await proxy.chat(FREE[0].id)).status, 200);
+});
+
+test('failed background refreshes are throttled and later unknown chats inside the gate do not wait', async (t) => {
+  const proxy = await refreshingProxy(t);
+  proxy.advance(3600_001);
+  proxy.update({});
+  const started = proxy.hold();
+  await proxy.list();
+  await started;
+  const waiting = proxy.chat('missing-free');
+  assert.equal(proxy.models.length, 4);
+  proxy.release();
+  assert.equal((await waiting).status, 404);
+  assert.equal((await proxy.chat('still-missing-free')).status, 404);
+  assert.equal((await proxy.chat(FREE[0].id)).status, 200);
+  await proxy.list();
+  await proxy.list();
+  assert.equal(proxy.models.length, 4);
+});
+
+test('disconnecting while waiting for discovery never sends an upstream chat', async (t) => {
+  const proxy = await refreshingProxy(t);
+  proxy.advance(60_001);
+  const added = row('after-disconnect-free');
+  proxy.update({ 'key-one': { body: { data: [added] } }, 'key-two': { body: { data: [] } } });
+  const started = proxy.hold();
+  const serverClosed = new Promise((resolve) => proxy.server.once('request', (req, res) => res.once('close', resolve)));
+  const request = http.request(proxy.base + '/v1/chat/completions', { method: 'POST', headers: auth });
+  request.on('error', () => {});
+  request.end(chatBody(added.id));
+  await started;
+  request.destroy();
+  await serverClosed;
+  proxy.advance(60_001);
+  const waiting = proxy.chat('missing-free');
+  proxy.release();
+  assert.equal((await waiting).status, 404);
+  assert.equal(proxy.chats.length, 0);
+});
+
+test('known model chats recover keys whose startup catalog failed without waiting', async (t) => {
+  const proxy = await refreshingProxy(t, { 'key-one': { body: { data: [FREE[0]] } }, 'key-two': { status: 503 } });
+  proxy.advance(60_001);
+  proxy.update({ 'key-one': { body: { data: [] } }, 'key-two': { body: { data: [FREE[0]] } } });
+  const started = proxy.hold();
+  assert.equal((await proxy.chat(FREE[0].id)).status, 200);
+  await started;
+  assert.equal(proxy.chats[0].key, 'key-one');
+  proxy.advance(60_001);
+  const joined = new Promise((resolve) => proxy.server.once('request', (req) => req.once('end', () => setImmediate(resolve))));
+  const waiting = proxy.chat('missing-free');
+  await joined;
+  proxy.release();
+  assert.equal((await waiting).status, 404);
+  assert.equal((await proxy.chat(FREE[0].id)).status, 200);
+  assert.equal(proxy.chats.at(-1).key, 'key-two');
+  assert.equal(proxy.models.length, 4);
+});
+
+test('rejected catalog keys do not trigger recovery on known chats but unknown models retry them', async (t) => {
+  const proxy = await refreshingProxy(t, { 'key-one': { body: { data: [FREE[0]] } } });
+  proxy.advance(60_001);
+  assert.equal((await proxy.chat(FREE[0].id)).status, 200);
+  proxy.advance(60_001);
+  assert.equal((await proxy.chat(FREE[0].id)).status, 200);
+  assert.equal(proxy.models.length, 2);
+  assert.equal((await proxy.chat('missing-free')).status, 404);
+  assert.equal(proxy.models.length, 4);
+  proxy.advance(60_001);
+  assert.equal((await proxy.chat(FREE[0].id)).status, 200);
+  assert.equal(proxy.models.length, 4);
+});
+
+test('a hanging shared discovery times out and later unknown requests inside the gate return immediately', async (t) => {
+  let at = 0;
+  let hanging = false;
+  let calls = 0;
+  const { fetcher: inner } = makeFetch(CATALOGS);
+  const started = deferred();
+  const fetcher = async (url, init) => {
+    if (!hanging || !url.endsWith('/models')) return inner(url, init);
+    calls++;
+    if (calls === 2) started.resolve();
+    return new Promise((resolve, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true }));
+  };
+  const { base, server } = await launch(t, CATALOGS, undefined, { fetcher, now: () => at });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  at = 60_001;
+  hanging = true;
+  const chat = () => fetch(base + '/v1/chat/completions', { method: 'POST', headers: auth, body: chatBody('missing-free') });
+  const first = chat();
+  await started.promise;
+  const joined = new Promise((resolve) => server.once('request', (req) => req.once('end', () => setImmediate(resolve))));
+  const second = chat();
+  await joined;
+  t.mock.timers.tick(15_000);
+  assert.equal((await first).status, 404);
+  assert.equal((await second).status, 404);
+  assert.equal((await chat()).status, 404);
+  assert.equal(calls, 2);
+});
+
+test('synthetic quota errors expose the recheck delay and real reset to clients', async (t) => {
+  const reset = '2026-12-01T03:43:50.012Z';
+  const { base } = await launch(t, CATALOGS, () => Response.json({ error: { code: 'usage_limit_reached' } }, {
+    status: 429, headers: { 'x-ccode-limit-5h-remaining': '0', 'x-ccode-limit-5h-reset': reset },
+  }), { now: () => Date.parse('2026-11-30T00:00:00Z') });
+  const response = await fetch(base + '/v1/chat/completions', { method: 'POST', headers: auth, body: chatBody(FREE[0].id) });
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get('retry-after'), '60');
+  const { error } = await response.json();
+  assert.equal(error.code, 'insufficient_quota');
+  assert.ok(error.message.includes(reset));
+});
+
+test('model_unavailable reaches the client without rotating keys', async (t) => {
+  const { base, calls } = await launch(t, CATALOGS, () => Response.json({
+    error: { type: 'permission_error', code: 'model_unavailable', message: 'secret provider text' },
+  }, { status: 403 }));
+  const response = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: auth, body: chatBody(FREE[0].id) });
+  assert.equal(response.status, 403);
+  const { error } = await response.json();
+  assert.equal(error.code, 'model_unavailable');
+  assert.match(error.message, /temporarily unavailable at CCode.*another model/);
+  assert.equal(calls.chat.length, 1);
+  assert.equal(calls.chat[0].key, 'key-one');
+});
+
+test('measured concurrency errors retain Retry-After and do not rotate', async (t) => {
+  const { base, calls } = await launch(t, CATALOGS, () => Response.json({
+    error: { message: 'Too many concurrent requests (limit 4).', type: 'rate_limit_error', code: 'concurrency_limit_exceeded' },
+  }, { status: 429, headers: { 'retry-after': '1', 'x-ratelimit-reset-requests': '60s' } }));
+  const response = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: auth, body: chatBody(FREE[0].id) });
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get('retry-after'), '1');
+  assert.equal((await response.json()).error.code, 'concurrency_limit_exceeded');
+  assert.equal(calls.chat.length, 1);
+});
+
+test('startProxy reports a port that is already in use as EADDRINUSE', async (t) => {
+  const blocker = http.createServer();
+  await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => blocker.close(resolve)));
+
+  const { fetcher } = makeFetch(CATALOGS);
+  await assert.rejects(
+    startProxy({ keys: KEYS, proxyKey: PROXY_KEY, port: blocker.address().port, fetcher }),
+    { code: 'EADDRINUSE' },
+  );
 });

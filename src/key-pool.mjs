@@ -52,11 +52,15 @@ function headerReset(headers, at) {
   return { until, complete: exhausted > 0 && complete };
 }
 
-function limitsReset(data, at) {
-  if (!data || typeof data !== 'object') return 0;
+export function limitWindows(data) {
+  if (!data || typeof data !== 'object') return {};
   const tierWindows = data.tiers && typeof data.tiers === 'object' ? data.tiers.free?.windows : undefined;
   const windows = tierWindows && Object.keys(tierWindows).length ? tierWindows : data.windows;
-  if (!windows || typeof windows !== 'object') return 0;
+  return windows && typeof windows === 'object' ? windows : {};
+}
+
+function limitsReset(data, at) {
+  const windows = limitWindows(data);
   let until = 0;
   for (const [name, window] of Object.entries(windows)) {
     if (!LIMIT_KEYS.has(name) || !window || typeof window !== 'object') continue;
@@ -146,36 +150,74 @@ function retryAfterReset(response, at) {
   return Number.isFinite(date) && date > at ? date : 0;
 }
 
+function waitFor(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
 export function createKeyPool({ keys, request, now = Date.now }) {
   const cooldowns = new Map();
+  const checks = new Map();
+  const localErrors = new WeakSet();
 
   const activeUntil = (key, at) => {
-    const until = cooldowns.get(key);
-    if (!until) return 0;
-    if (until <= at) {
+    const cooldown = cooldowns.get(key);
+    if (!cooldown) return 0;
+    if (cooldown.until <= at) {
       cooldowns.delete(key);
       return 0;
     }
-    return until;
+    return cooldown.until;
   };
 
   const cool = (key, until, at) => {
-    if (until > at) cooldowns.set(key, Math.max(cooldowns.get(key) ?? 0, until));
+    if (until > at) cooldowns.set(key, { until: Math.max(cooldowns.get(key)?.until ?? 0, until), checkedAt: at });
   };
 
-  const limitsResetFor = async (key, signal, at) => {
+  const readLimits = async (key, signal) => {
+    const controller = new AbortController();
+    const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    const timer = setTimeout(() => controller.abort(new Error('limits request timed out')), 15_000);
+    timer.unref?.();
     try {
-      const response = await request('/limits', key, { method: 'GET', signal });
-      const { json } = await readBounded(response);
-      return response.ok ? limitsReset(json, at) : 0;
+      return await waitFor((async () => {
+        const response = await request('/limits', key, { method: 'GET', signal: combined });
+        const { json } = await readBounded(response);
+        return response.ok ? json : null;
+      })(), combined);
     } catch (error) {
       if (signal?.aborted) throw error;
-      return 0;
+      return null;
+    } finally {
+      clearTimeout(timer);
     }
+  };
+
+  const recheck = (key, cooldown) => {
+    if (checks.has(key)) return checks.get(key);
+    const pending = readLimits(key).then((data) => {
+      // A newer quota error must not be cleared by an older limits response.
+      if (cooldowns.get(key) !== cooldown) return;
+      const windows = Object.entries(limitWindows(data)).filter(([name]) => LIMIT_KEYS.has(name));
+      if (windows.length && windows.every(([, window]) => parseRemaining(window?.remaining) > 0)) {
+        cooldowns.delete(key);
+      } else {
+        cooldown.until = Math.max(cooldown.until, limitsReset(data, now()));
+        cooldown.checkedAt = now();
+      }
+    }).finally(() => checks.delete(key));
+    checks.set(key, pending);
+    return pending;
   };
 
   const unavailable = (usable, at) => {
     let nearest = 0;
+    let earliestReset = 0;
     let allCooled = usable.length > 0;
     for (const key of usable) {
       const until = activeUntil(key, at);
@@ -183,21 +225,25 @@ export function createKeyPool({ keys, request, now = Date.now }) {
         allCooled = false;
         continue;
       }
-      if (!nearest || until < nearest) nearest = until;
+      const next = Math.min(until, cooldowns.get(key).checkedAt + 60_000);
+      if (!nearest || next < nearest) nearest = next;
+      if (!earliestReset || until < earliestReset) earliestReset = until;
     }
     if (!allCooled) nearest = 0;
     const headers = { 'content-type': 'application/json' };
     if (nearest) headers['retry-after'] = String(Math.max(1, Math.ceil((nearest - at) / 1000)));
-    return new Response(
+    const response = new Response(
       JSON.stringify({
         error: {
-          message: 'No upstream key is currently usable.',
+          message: 'No upstream key is currently usable.' + (earliestReset ? ' Earliest quota reset: ' + new Date(earliestReset).toISOString() + '.' : ''),
           type: 'insufficient_quota',
           code: 'insufficient_quota',
         },
       }),
       { status: 429, headers },
     );
+    localErrors.add(response);
+    return response;
   };
 
   async function complete(body, options = {}) {
@@ -205,7 +251,13 @@ export function createKeyPool({ keys, request, now = Date.now }) {
     const usable = allowedKeys ? keys.filter((key) => allowedKeys.has(key)) : keys;
 
     for (const key of usable) {
-      if (activeUntil(key, now())) continue;
+      if (signal?.aborted) throw signal.reason;
+      if (activeUntil(key, now())) {
+        const cooldown = cooldowns.get(key);
+        if (checks.has(key) || now() - cooldown.checkedAt >= 60_000) await waitFor(recheck(key, cooldown), signal);
+        if (signal?.aborted) throw signal.reason;
+        if (activeUntil(key, now())) continue;
+      }
 
       const response = await request('/chat/completions', key, {
         method: 'POST',
@@ -214,12 +266,7 @@ export function createKeyPool({ keys, request, now = Date.now }) {
         signal,
       });
 
-      if (response.ok) {
-        const at = now();
-        const { until } = headerReset(response.headers, at);
-        if (until) cool(key, until, at);
-        return response;
-      }
+      if (response.ok) return response;
 
       const { raw, json } = await readBounded(response);
       const answer = terminal(response, raw);
@@ -228,7 +275,7 @@ export function createKeyPool({ keys, request, now = Date.now }) {
       const at = now();
       const header = headerReset(response.headers, at);
       let until = header.until;
-      if (!header.complete) until = Math.max(until, await limitsResetFor(key, signal, at));
+      if (!header.complete) until = Math.max(until, limitsReset(await readLimits(key, signal), at));
       if (!until) until = retryAfterReset(response, at);
       if (until > at) cool(key, until, at);
     }
@@ -236,5 +283,5 @@ export function createKeyPool({ keys, request, now = Date.now }) {
     return unavailable(usable, now());
   }
 
-  return { complete };
+  return { complete, isLocalError: (response) => localErrors.has(response) };
 }

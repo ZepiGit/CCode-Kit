@@ -1,3 +1,4 @@
 .omp/
 node_modules/
 *.tgz
+CCODE-ANALYSIS.md
