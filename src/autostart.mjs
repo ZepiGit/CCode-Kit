@@ -176,14 +176,20 @@ function linuxBackend(ctx) {
   const systemctl = (...args) => run('systemctl', ['--user', ...args]);
   const labelOf = (...args) => `systemctl --user ${args.join(' ')}`;
 
-  // systemd looks for user units below its own XDG_CONFIG_HOME; one that is set only in this shell does not move them.
-  // show-environment prints a value with special characters as $'...' with backslash escapes.
+  // The user manager decides where it looks for units when it starts; XDG_CONFIG_HOME in this shell, or in the environment the
+  // manager hands to services, does not move that. Its UnitPath property lists the folders: the first one is
+  // "<config>/systemd/user.control", and "<config>/systemd/user" beside it is where users' own units go. systemctl prints the
+  // list separated by spaces, with every other byte that needs it written as \xNN.
   let located;
   const unitPath = () =>
-    (located ??= systemctl('show-environment').then((shown) => {
-      const value = shown.code === 0 ? /^XDG_CONFIG_HOME=(.+)$/m.exec(shown.stdout)?.[1] : undefined;
-      const base = value?.startsWith("$'") ? value.slice(2, -1).replace(/\\(.)/g, '$1') : value;
-      return p.join(base ?? p.join(home, '.config'), 'systemd', 'user', UNIT_NAME);
+    (located ??= systemctl('show', '--property=UnitPath', '--value').then((shown) => {
+      const folders = shown.code === 0
+        ? shown.stdout.trim().split(' ').map((folder) =>
+            Buffer.from(folder.replace(/\\x([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))), 'latin1').toString('utf8'))
+        : [];
+      const control = folders.find((folder) => folder.endsWith('/systemd/user.control'));
+      const users = control?.slice(0, -'.control'.length);
+      return p.join(folders.includes(users) ? users : p.join(home, '.config', 'systemd', 'user'), UNIT_NAME);
     }));
 
   async function status() {

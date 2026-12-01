@@ -695,13 +695,16 @@ test('keyStatus safely reports failed, invalid, oversized and timed-out response
   assert.deepEqual(await pending, { ok: false, failures: failures({ code: 'timeout' }), rateLimits: {}, windows: [] });
 });
 
+// Every key answers, but not with a catalog: a failure that says nothing about the keys themselves.
+const UNREACHABLE = Object.fromEntries(KEYS.map((key) => [key, { status: 503, body: { error: { code: 'server_error' } } }]));
+
 function deferred() {
   let resolve;
   const promise = new Promise((done) => { resolve = done; });
   return { promise, resolve };
 }
 
-async function refreshingProxy(t, initial = CATALOGS) {
+async function refreshingProxy(t, initial = CATALOGS, options = {}) {
   let at = 0;
   let catalogs = initial;
   let gate;
@@ -715,7 +718,7 @@ async function refreshingProxy(t, initial = CATALOGS) {
     if (gate) await gate.promise;
     return makeFetch(catalogs).fetcher(url, init);
   };
-  const proxy = await launch(t, initial, undefined, { fetcher, now: () => at });
+  const proxy = await launch(t, initial, undefined, { fetcher, now: () => at, ...options });
   return {
     ...proxy, models, chats: inner.calls.chat,
     advance: (ms) => { at += ms; },
@@ -788,9 +791,43 @@ test('an in-flight chat keeps its allowed keys when refresh removes the model', 
   assert.deepEqual(calls.chat.map(({ key }) => key), ['key-one']);
 });
 
-test('a failed refresh changes nothing and is still throttled', async (t) => {
-  const proxy = await refreshingProxy(t);
+test('a refresh in which every key is rejected empties the catalog, answers 401 and recovers when the keys work again', async (t) => {
+  const lines = [];
+  const proxy = await refreshingProxy(t, CATALOGS, { log: (line) => lines.push(line) });
+  // Every key is rejected: the makeFetch default for a missing catalog is HTTP 401.
   proxy.update({});
+  proxy.advance(60_001);
+  // The unknown model waits for the refresh, in which both keys are rejected.
+  const refused = await proxy.chat('missing-free');
+  assert.equal(refused.status, 401, 'an empty catalog after rejections is not "no models for this plan"');
+  assert.equal((await refused.json()).error.code, 'upstream_invalid_api_key');
+  assert.deepEqual((await (await proxy.list()).json()).data, []);
+
+  const later = await proxy.chat(FREE[0].id);
+  assert.equal(later.status, 401);
+  assert.equal((await later.json()).error.code, 'upstream_invalid_api_key');
+  assert.equal(proxy.chats.length, 0, 'no rejected key is asked');
+  assert.match(lines.at(-1), /\/chat\/completions: HTTP 401 from the proxy, CCode rejected every stored key$/);
+
+  proxy.update(CATALOGS);
+  proxy.advance(60_001);
+  assert.equal((await proxy.chat(FREE[0].id)).status, 200);
+  assert.deepEqual((await (await proxy.list()).json()).data, FREE);
+});
+
+test('a refresh that reaches no key still takes a rejected key out and keeps the unreachable one', async (t) => {
+  const proxy = await refreshingProxy(t);
+  proxy.update({ 'key-two': { status: 503, body: { error: { code: 'server_error' } } } });
+  proxy.advance(60_001);
+  assert.equal((await proxy.chat('missing-free')).status, 404);
+  assert.deepEqual((await (await proxy.list()).json()).data, FREE.slice(0, 3), 'only the models of the unreachable key are left');
+  assert.equal((await proxy.chat(FREE[0].id)).status, 200);
+  assert.deepEqual(proxy.chats.map(({ key }) => key), ['key-two']);
+});
+
+test('a refresh that only could not reach the keys changes nothing and is still throttled', async (t) => {
+  const proxy = await refreshingProxy(t);
+  proxy.update(UNREACHABLE);
   proxy.advance(60_001);
   assert.equal((await proxy.chat('missing-free')).status, 404);
   assert.deepEqual((await (await proxy.list()).json()).data, FREE);
@@ -889,10 +926,46 @@ test('failed requests leave one log line each, without stored keys, control char
   assert.equal((await fetch(`${base}/v1/models`)).status, 401);
 
   assert.deepEqual(lines, [
-    '2026-12-01T00:00:00.000Z /chat/completions: CCode answered HTTP 400 (context_length_exceeded | invalid_request_error | Too long for [key]. Use [key] instead.)',
-    '2026-12-01T00:00:00.000Z /chat/completions: request to CCode failed (TypeError ENOTFOUND)',
-    '2026-12-01T00:00:00.000Z /chat/completions: request to CCode failed (TypeError)',
+    '2026-12-01T00:00:00.000Z /chat/completions: HTTP 400 from CCode (context_length_exceeded | invalid_request_error | Too long for [key]. Use [key] instead.)',
+    '2026-12-01T00:00:00.000Z /chat/completions: HTTP 502 from the proxy, the request to CCode failed (TypeError ENOTFOUND)',
+    '2026-12-01T00:00:00.000Z /chat/completions: HTTP 502 from the proxy, the request to CCode failed (TypeError)',
   ]);
+});
+
+test('the log takes out every credential before it cuts the text, and keeps each failure on one line', async (t) => {
+  const lines = [];
+  const keys = ['short-secret', 'short-secret-with-long-suffix'];
+  let message = '';
+  let exhausted = false;
+  const fetcher = async (url) => {
+    if (url.endsWith('/models')) return Response.json({ data: [FREE[0]] });
+    if (url.endsWith('/limits')) return Response.json({ windows: { five_hour: { remaining: 0, resets_at: '2026-12-01T05:00:00Z' } } });
+    if (exhausted) return Response.json({ error: { code: 'usage_limit_reached' } }, { status: 429 });
+    return Response.json({ error: { message } }, { status: 400 });
+  };
+  const server = await startProxy({ keys, proxyKey: PROXY_KEY, port: 0, fetcher, log: (line) => lines.push(line), now: () => Date.UTC(2026, 11, 1) });
+  t.after(() => {
+    server.closeAllConnections?.();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  const send = () => fetch(`http://127.0.0.1:${server.address().port}/v1/chat/completions`, { method: 'POST', headers: auth, body: chatBody(FREE[0].id) });
+  const said = (line) => line.slice(line.indexOf('(') + 1, -1);
+
+  // The longer key holds the shorter one, the local key is echoed too, and Unicode line breaks try to start a new line.
+  message = `echo ${keys[1]} and ${keys[0]} and ${PROXY_KEY}\u0085next\u2028line\u2029end`;
+  assert.equal((await send()).status, 400);
+  assert.equal(said(lines.at(-1)), 'echo [key] and [key] and [key] next line end');
+
+  // A key that starts just before the 400-character cut must not leave its beginning behind.
+  message = `${'x'.repeat(390)} ${keys[1]} ${'y'.repeat(50)}`;
+  assert.equal((await send()).status, 400);
+  assert.equal(said(lines.at(-1)).length, 400);
+  assert.ok(!lines.at(-1).includes('short'), lines.at(-1));
+
+  exhausted = true;
+  assert.equal((await send()).status, 429);
+  assert.equal(lines.at(-1), '2026-12-01T00:00:00.000Z /chat/completions: HTTP 429 from the proxy (No upstream key is currently usable. Earliest quota reset: 2026-12-01T05:00:00.000Z.)');
+  assert.equal(lines.length, 3);
 });
 
 test('stale list and detail requests answer immediately and share a background refresh', async (t) => {
@@ -920,7 +993,7 @@ test('stale list and detail requests answer immediately and share a background r
 test('a stale detail triggers refresh and background failure leaves the catalog usable', async (t) => {
   const proxy = await refreshingProxy(t);
   proxy.advance(3600_001);
-  proxy.update({});
+  proxy.update(UNREACHABLE);
   const started = proxy.hold();
   const detail = await fetch(`${proxy.base}/v1/models/${FREE[0].id}`, { headers: auth });
   await started;
@@ -934,7 +1007,7 @@ test('a stale detail triggers refresh and background failure leaves the catalog 
 test('failed background refreshes are throttled and later unknown chats inside the gate do not wait', async (t) => {
   const proxy = await refreshingProxy(t);
   proxy.advance(3600_001);
-  proxy.update({});
+  proxy.update(UNREACHABLE);
   const started = proxy.hold();
   await proxy.list();
   await started;

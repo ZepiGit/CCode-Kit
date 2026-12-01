@@ -169,22 +169,32 @@ test('linux: enable writes a user unit that retries every 30 s without limit exc
   assert.equal(unit.Unit.StartLimitBurst, undefined);
 
   assert.deepEqual(run.calls, [
-    'systemctl --user show-environment',
+    'systemctl --user show --property=UnitPath --value',
     'systemctl --user daemon-reload',
     `systemctl --user enable ${UNIT}`,
     `systemctl --user restart ${UNIT}`,
   ]);
 });
 
-test('linux: the unit goes where systemd looks, not where this shell\'s XDG_CONFIG_HOME points', async (t) => {
-  for (const [shown, expected] of [
-    ['HOME=/home/tester\nXDG_CONFIG_HOME=/srv/cfg\nLANG=C\n', `/srv/cfg/systemd/user/${UNIT}`],
-    ["XDG_CONFIG_HOME=$'/srv/My Config \\'n\\' Co'\n", `/srv/My Config 'n' Co/systemd/user/${UNIT}`],
-    ['HOME=/home/tester\n', `/home/tester/.config/systemd/user/${UNIT}`],
+test('linux: the unit goes into the folder the user manager searches, whatever XDG_CONFIG_HOME says here or in its service environment', async (t) => {
+  const runtime = '/run/user/1000/systemd';
+  const searched = (config) => `${config}/systemd/user.control ${runtime}/user.control ${runtime}/transient ${config}/systemd/user /etc/systemd/user ${runtime}/user /usr/lib/systemd/user\n`;
+  for (const [unitPath, expected] of [
+    [searched('/srv/cfg'), `/srv/cfg/systemd/user/${UNIT}`],
+    // systemctl writes a space as \x20, a backslash as \x5c and every byte of "ü" as its own \xNN.
+    [searched('/srv/My\\x20Conf\\x5cig\\x20f\\xc3\\xbcr'), `/srv/My Conf\\ig für/systemd/user/${UNIT}`],
+    // An old systemd without the ".control" folders, an unusable answer and a failing command fall back to ~/.config.
+    ['/home/other/.config/systemd/user /etc/systemd/user\n', `/home/tester/.config/systemd/user/${UNIT}`],
+    ['/srv/cfg/systemd/user.control /etc/systemd/user\n', `/home/tester/.config/systemd/user/${UNIT}`],
+    [undefined, `/home/tester/.config/systemd/user/${UNIT}`],
   ]) {
     const { autostart, vfs } = await linuxFixture(t, {
       env: { XDG_CONFIG_HOME: '/tmp/only-in-this-shell' },
-      respond: (command) => (command.endsWith('show-environment') ? { stdout: shown } : undefined),
+      respond: (command) => {
+        if (command.endsWith('show --property=UnitPath --value')) return unitPath === undefined ? { code: 1, stderr: 'Failed to connect to bus\n' } : { stdout: unitPath };
+        // What the manager hands to services is not where it looks for units.
+        if (command.endsWith('show-environment')) return { stdout: 'XDG_CONFIG_HOME=/srv/exported-to-services\n' };
+      },
     });
     await autostart.enable({ port: 9001 });
     assert.equal(await vfs.exists(expected), true, expected);
@@ -285,7 +295,7 @@ test('linux: disable stops and removes the unit, and is fine when nothing is ins
       command.includes('disable --now') ? { code: 1, stderr: `Failed to disable unit: Unit file ${UNIT} does not exist.\n` } : undefined,
   });
   await missing.autostart.disable();
-  assert.deepEqual(missing.run.calls, ['systemctl --user show-environment', `systemctl --user disable --now ${UNIT}`]);
+  assert.deepEqual(missing.run.calls, ['systemctl --user show --property=UnitPath --value', `systemctl --user disable --now ${UNIT}`]);
 });
 
 test('linux: a failed disable keeps the unit so it can be retried', async (t) => {

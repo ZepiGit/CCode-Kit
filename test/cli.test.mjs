@@ -23,8 +23,7 @@ async function tempConfig(t) {
 function run(args, { config, input = '', env = {}, entry = cli } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [entry, ...args], {
-      // HOME too: without --port the CLI reads the background proxy's saved port, which must not come from this machine.
-      env: { ...process.env, XDG_CONFIG_HOME: config, ...(config && { HOME: config, USERPROFILE: config }), ...env },
+      env: { ...process.env, XDG_CONFIG_HOME: config, ...env },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -127,8 +126,10 @@ test('keys add --stdin persists privately, lists labels, and never prints the se
 test('proxy key is stable, high-entropy, and separate from stored upstream keys', async (t) => {
   const config = await tempConfig(t);
   const secret = 'sk-cli-test-0000000000000000000000000002';
+  // Without --port the CLI asks the service manager for the saved port, so this call runs with the fake one.
+  const box = await sandbox(t);
 
-  const first = await run(['connection'], { config });
+  const first = await box.run(['connection'], { config });
   assert.equal(first.code, 0, first.stderr);
   assert.equal(first.stdout.trim().split('\n').length, 3);
   assert.equal(first.stdout.trim().split('\n')[2], 'Anthropic Messages base URL: http://127.0.0.1:8467');

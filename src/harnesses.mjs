@@ -253,7 +253,7 @@ export function createHarnesses(overrides = {}) {
               // A file the kit cannot read holds no entry of its own.
             }
           }
-          return { id: adapter.id, label: adapter.label, detected, configured, path: file, present: text !== null };
+          return { id: adapter.id, label: adapter.label, detected, configured, path: file, present: await exists(file) };
         }),
       );
       // OMP and pi both follow PI_CODING_AGENT_DIR. When two assistants resolve to one folder, the folder alone

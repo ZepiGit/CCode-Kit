@@ -8,6 +8,7 @@ const BASE = 'https://api.ccode.si/v1';
 const MAX_BODY = 16 * 1024 * 1024;
 const CATALOG_LIMIT = 1024 * 1024;
 const DISCOVERY_TIMEOUT_MS = 15_000;
+const REJECTED_KEY_MESSAGE = 'The upstream provider rejected the configured API key (upstream_invalid_api_key).';
 const KNOWN_CODES = new Set([
   'reasoning_not_supported',
   'invalid_api_key',
@@ -163,7 +164,9 @@ async function snapshotModels(keys, request, previous = new Map(), rejected = ne
     rejected.delete(result.key);
     catalogs.set(result.key, result.rows.filter(isFreeModel));
   }
-  if (succeeded === 0) {
+  // With nothing to fall back on (startup, "cckit models") a round without any answer is an error. A refresh goes on with
+  // the catalogs it kept, so that rejected keys still leave when the other keys could not be reached.
+  if (succeeded === 0 && previous.size === 0) {
     throw Object.assign(
       new Error(`model discovery failed for all ${keys.length} key(s): ${[...failures].join(', ')}`),
       { permanent: results.every((result) => isRejection(result.failure)) },
@@ -312,7 +315,7 @@ function sendUpstreamError(upstream, res, parsed) {
   if (res.anthropic && status === 403) {
     message = 'CCode refused the request. The model may be temporarily unavailable or not part of your plan.';
   } else if (code === 'invalid_api_key') {
-    message = 'The upstream provider rejected the configured API key (upstream_invalid_api_key).';
+    message = REJECTED_KEY_MESSAGE;
   } else if (code === 'plan_required') {
     message = 'The upstream provider requires an authorized plan or API access for this model (plan_required).';
   } else if (code === 'model_unavailable') {
@@ -348,7 +351,7 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch,
     refreshing = snapshotModels(keys, request, catalogs, rejected).then((snapshot) => {
       models = snapshot.models;
       catalogs = snapshot.catalogs;
-      lastSuccess = now();
+      if (snapshot.failedKeyCount < keys.length) lastSuccess = now();
     }).catch(() => {}).finally(() => { refreshing = undefined; });
     return refreshing;
   };
@@ -360,11 +363,13 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch,
     if (now() - lastAttempt > 60_000) void refresh();
   } });
   const expectedDigest = createHash('sha256').update(proxyKey).digest();
-  // Stored keys and control characters never reach the log, whatever an error text holds.
-  const report = (text) => log(
-    keys.reduce((line, key) => line.replaceAll(key, '[key]'), `${new Date(now()).toISOString()} ${text}`)
-      .replace(/[\u0000-\u001f\u007f]+/g, ' '),
-  );
+  // Neither a stored key nor the local key reaches the log, whatever an error text holds. Longest first, so a key that
+  // starts with another key goes as a whole.
+  const secrets = [...new Set([...keys, proxyKey])].sort((a, b) => b.length - a.length);
+  const redact = (text) => secrets.reduce((line, secret) => line.replaceAll(secret, '[key]'), text);
+  // One line each: control characters and Unicode line breaks in upstream text become a space.
+  const report = (text) => log(`${new Date(now()).toISOString()} ${redact(text).replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ')}`);
+  const everyKeyRejected = () => keys.every((key) => rejected.has(key));
 
   async function handleCompletion(req, res, path) {
     const declared = Number(req.headers['content-length']);
@@ -395,7 +400,12 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch,
       if (!models.has(body.model) && (refreshing || now() - lastAttempt > 60_000)) await refresh();
       if (res.destroyed || controller.signal.aborted) return;
       if (models.has(body.model) && keys.some((key) => !catalogs.has(key) && !rejected.has(key)) && now() - lastAttempt > 60_000) void refresh();
-      if (models.size === 0) return noModels(res);
+      if (models.size === 0) {
+        if (!everyKeyRejected()) return noModels(res);
+        // The catalog is empty because the refresh took every rejected key out: say so, as the first rejected request did.
+        report(`${path}: HTTP 401 from the proxy, CCode rejected every stored key`);
+        return sendError(res, 401, { message: REJECTED_KEY_MESSAGE, type: 'authentication_error', code: 'upstream_invalid_api_key' });
+      }
       const entry = models.get(body.model);
       if (!entry) return modelNotFound(res);
       const upstream = await pool.complete(raw, { signal: controller.signal, allowedKeys: entry.keys, path });
@@ -403,12 +413,13 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch,
       else if (pool.isLocalError(upstream)) {
         const retryAfter = upstream.headers.get('retry-after');
         const { error } = await upstream.json();
-        report(`${path}: ${error.message}`);
+        report(`${path}: HTTP ${upstream.status} from the proxy (${error.message})`);
         sendError(res, upstream.status, error, retryAfter ? { 'retry-after': retryAfter } : {});
       } else {
         const parsed = pool.errorOf(upstream);
         const said = ['code', 'type', 'message'].map((field) => parsed?.error?.[field]).filter((part) => typeof part === 'string').join(' | ');
-        report(`${path}: CCode answered HTTP ${upstream.status}${said ? ` (${said.slice(0, 400)})` : ''}`);
+        // Redacted before it is cut, so no part of a key is left at the cut.
+        report(`${path}: HTTP ${upstream.status} from CCode${said ? ` (${redact(said).slice(0, 400)})` : ''}`);
         sendUpstreamError(upstream, res, parsed);
       }
     } catch (error) {
@@ -417,7 +428,8 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch,
         return;
       }
       // The error name and system code, not the message: fetch puts a refused header value into it.
-      report(`${path}: request to CCode failed (${[error?.name, error?.cause?.code ?? error?.code].filter(Boolean).join(' ')})`);
+      const reason = [error?.name, error?.cause?.code ?? error?.code].filter(Boolean).join(' ');
+      report(`${path}: ${res.headersSent ? 'the answer from CCode broke off' : 'HTTP 502 from the proxy, the request to CCode failed'} (${reason})`);
       if (res.headersSent) {
         res.destroy();
         return;
@@ -468,7 +480,8 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch,
   const server = http.createServer((req, res) => {
     res.anthropic = req.url?.startsWith('/v1/messages');
     handle(req, res).catch((error) => {
-      report(`${req.method} ${req.url}: internal error: ${error?.stack ?? error}`);
+      // The whole stack: this is a defect of the proxy, and the credentials are taken out like everywhere else.
+      report(`${req.method} ${req.url}: HTTP 500 from the proxy, internal error: ${error?.stack ?? error}`);
       if (res.headersSent || res.destroyed) {
         res.destroy();
         return;
