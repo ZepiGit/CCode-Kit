@@ -1024,8 +1024,8 @@ test('limits prints measured plan, expiry, rates and windows while another key f
     '  Plan      free · key expires 2026-12-30 14:08 UTC',
     '  Rate      30 requests/minute · 4 at the same time',
     '  5 hours   0 of 2 credits used · not started',
-    '  Week      0.21 of 5 credits used · resets 2026-12-07 11:34 UTC',
-    '  Month     10 of 10 credits used · used up · resets 2026-12-30 11:34 UTC',
+    '  Week      0.21 of 5 credits used · resets in 7 d 11 h 35 min',
+    '  Month     10 of 10 credits used · used up · resets in 30 d 11 h 35 min',
     'rejected',
     '  /key: HTTP 401, invalid_api_key',
     '  /limits: HTTP 401, invalid_api_key',
@@ -1070,6 +1070,35 @@ test('limits formats expired and expiring keys but invents no missing fields', a
     'expired', '  Plan      key expires 2026-11-29 10:11 UTC (expired)',
     'expiring', '  Plan      free · key expires 2026-12-02 10:11 UTC (expires in 3 days)', '',
   ].join('\n'));
+});
+
+test('limits shows a reset as the time left, so no clock time can be read in the wrong time zone', async (t) => {
+  // The stubbed clock reads 2026-11-30 00:00:00 UTC.
+  const windows = (five, week, month) => ({ secret: `sk-test-reset-${five.length}`, paths: {
+    '/v1/key': { body: {} },
+    '/v1/limits': { body: { windows: {
+      five_hour: { used: 1.95, limit: 2, remaining: 0.05, resets_at: five },
+      weekly: { used: 1, limit: 5, remaining: 4, resets_at: week },
+      monthly: { used: 1, limit: 10, remaining: 9, resets_at: month },
+    } } },
+  } });
+  const result = await limitsWithStub(t, {
+    soon: windows('2026-11-30T03:12:00Z', '2026-11-30T00:00:45.5Z', '2026-12-01T00:00:00Z'),
+    past: windows('2026-11-29T23:59:59.000Z', '2026-11-30T00:00:00Z', '2026-11-30T01:00:00Z'),
+  });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout, [
+    'soon',
+    '  5 hours   1.95 of 2 credits used · resets in 3 h 12 min',
+    '  Week      1 of 5 credits used · resets in 1 min',
+    '  Month     1 of 10 credits used · resets in 1 d',
+    'past',
+    '  5 hours   1.95 of 2 credits used · resets now',
+    '  Week      1 of 5 credits used · resets now',
+    '  Month     1 of 10 credits used · resets in 1 h',
+    '',
+  ].join('\n'));
+  assert.doesNotMatch(result.stdout, /UTC/);
 });
 
 test('limits keeps partial answers, rounds credits and explains unusable bodies', async (t) => {

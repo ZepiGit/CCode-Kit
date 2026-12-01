@@ -285,11 +285,11 @@ main
   Plan      free · key expires 2026-12-30 14:08 UTC
   Rate      30 requests/minute · 4 at the same time
   5 hours   0 of 2 credits used · not started
-  Week      0.21 of 5 credits used · resets 2026-12-07 11:34 UTC
-  Month     0.21 of 10 credits used · resets 2026-12-30 11:34 UTC
+  Week      0.21 of 5 credits used · resets in 6 d 21 h 26 min
+  Month     0.21 of 10 credits used · resets in 29 d 21 h 26 min
 ```
 
-Values come from CCode, not the proxy; missing fields stay out. Times are UTC, and `not started` means a window has not begun. `used up`, `expired` and `expires in 1 day` / `expires in N days` mark exhausted windows, expired keys and keys expiring within seven days. Failures appear under the key's label, never its secret; partial answers remain visible. Exit code is 0 when at least one of the two endpoints returns a usable successful answer for a key, otherwise 1.
+Values come from CCode, not the proxy; missing fields stay out. A reset is shown as the time left (`resets in 3 h 12 min`, with days for longer windows, or `resets now` once the time has come), the key expiry as a UTC date. `not started` means a window has not begun. `used up`, `expired` and `expires in 1 day` / `expires in N days` mark exhausted windows, expired keys and keys expiring within seven days. Failures appear under the key's label, never its secret; partial answers remain visible. Exit code is 0 when at least one of the two endpoints returns a usable successful answer for a key, otherwise 1.
 
 In measurements, two keys of the same CCode account showed identical windows: a second key of that account adds no allowance. Section 3 of CCode's [Acceptable Use Policy](https://ccode.si/acceptable-use) forbids creating several accounts or GitHub accounts to get more free credits or get around limits, and sharing, selling or renting keys or accounts.
 

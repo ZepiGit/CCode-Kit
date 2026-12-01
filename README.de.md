@@ -285,11 +285,11 @@ main
   Plan      free · key expires 2026-12-30 14:08 UTC
   Rate      30 requests/minute · 4 at the same time
   5 hours   0 of 2 credits used · not started
-  Week      0.21 of 5 credits used · resets 2026-12-07 11:34 UTC
-  Month     0.21 of 10 credits used · resets 2026-12-30 11:34 UTC
+  Week      0.21 of 5 credits used · resets in 6 d 21 h 26 min
+  Month     0.21 of 10 credits used · resets in 29 d 21 h 26 min
 ```
 
-Werte kommen von CCode, nicht vom Proxy; fehlende Felder bleiben weg. Zeiten sind UTC, `not started` bedeutet ein noch nicht begonnenes Fenster. `used up`, `expired` und `expires in 1 day` / `expires in N days` markieren aufgebrauchte Fenster, abgelaufene Keys und Keys mit höchstens sieben Tagen Restlaufzeit. Fehler stehen unter dem Key-Namen, nie unter dem geheimen Key; Teilantworten bleiben sichtbar. Der Exit-Code ist 0, wenn mindestens einer der beiden Endpunkte für einen Key eine brauchbare erfolgreiche Antwort liefert, sonst 1.
+Werte kommen von CCode, nicht vom Proxy; fehlende Felder bleiben weg. Ein Reset steht als verbleibende Zeit da (`resets in 3 h 12 min`, bei längeren Fenstern mit Tagen, oder `resets now`, sobald der Zeitpunkt erreicht ist), der Key-Ablauf als UTC-Datum. `not started` bedeutet ein noch nicht begonnenes Fenster. `used up`, `expired` und `expires in 1 day` / `expires in N days` markieren aufgebrauchte Fenster, abgelaufene Keys und Keys mit höchstens sieben Tagen Restlaufzeit. Fehler stehen unter dem Key-Namen, nie unter dem geheimen Key; Teilantworten bleiben sichtbar. Der Exit-Code ist 0, wenn mindestens einer der beiden Endpunkte für einen Key eine brauchbare erfolgreiche Antwort liefert, sonst 1.
 
 Bei Messungen zeigten zwei Keys desselben CCode-Kontos identische Zeitfenster: Ein zweiter Key dieses Kontos fügt kein Kontingent hinzu. Abschnitt 3 von CCodes [Acceptable Use Policy](https://ccode.si/acceptable-use) verbietet, mehrere Konten oder GitHub-Konten für mehr kostenlose Credits oder zum Umgehen von Limits anzulegen sowie Keys oder Konten zu teilen, zu verkaufen oder zu vermieten.
 

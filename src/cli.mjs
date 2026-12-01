@@ -275,6 +275,14 @@ async function models(args) {
 
 const utcMinute = (value) => new Date(value).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
 
+// The time left until `at`, as "in 2 d 3 h 12 min": unlike a clock time it cannot be read in the wrong time zone.
+function timeLeft(at, now) {
+  const minutes = Math.ceil((Date.parse(at) - now) / 60_000);
+  if (minutes <= 0) return 'now';
+  const parts = [[Math.floor(minutes / 1440), 'd'], [Math.floor(minutes / 60) % 24, 'h'], [minutes % 60, 'min']];
+  return 'in ' + parts.filter(([count]) => count > 0).map(([count, unit]) => `${count} ${unit}`).join(' ');
+}
+
 const credits = (value, used = false) => value > 0 && value < 0.01 ? '<0.01' : String((used ? Math.floor(value * 100) : Math.round(value * 100)) / 100);
 
 async function limits(args) {
@@ -283,6 +291,7 @@ async function limits(args) {
   const { describeFailure, keyStatus } = await import('./proxy.mjs');
   const entries = Object.entries(state.keys);
   const statuses = await Promise.all(entries.map(([, key]) => keyStatus(key)));
+  const now = Date.now();
   let answered = 0;
   for (const [index, [label]] of entries.entries()) {
     console.log(label);
@@ -313,7 +322,7 @@ async function limits(args) {
       else if (window.limit !== undefined) parts.push(credits(window.limit) + ' credits limit');
       if (window.usedUp) parts.push('used up');
       if (window.resetsAt === null) parts.push('not started');
-      else if (window.resetsAt) parts.push('resets ' + utcMinute(window.resetsAt));
+      else if (window.resetsAt) parts.push('resets ' + timeLeft(window.resetsAt, now));
       if (parts.length) console.log('  ' + labels[window.name].padEnd(10) + parts.join(' · '));
     }
   }
