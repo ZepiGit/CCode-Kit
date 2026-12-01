@@ -184,12 +184,16 @@ function linuxBackend(ctx) {
   const unitPath = () =>
     (located ??= systemctl('show', '--property=UnitPath', '--value').then((shown) => {
       const folders = shown.code === 0
-        ? shown.stdout.trim().split(' ').map((folder) =>
+        ? shown.stdout.trim().split(' ').filter(Boolean).map((folder) =>
             Buffer.from(folder.replace(/\\x([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))), 'latin1').toString('utf8'))
         : [];
       const control = folders.find((folder) => folder.endsWith('/systemd/user.control'));
       const users = control?.slice(0, -'.control'.length);
-      return p.join(folders.includes(users) ? users : p.join(home, '.config', 'systemd', 'user'), UNIT_NAME);
+      const usual = p.join(home, '.config', 'systemd', 'user');
+      // Without that pair (an older systemd, or a manager started with SYSTEMD_UNIT_PATH) the usual folder is used when the
+      // manager searches it or says nothing at all, and otherwise the folder it searches first: never one it does not search.
+      const folder = folders.includes(users) ? users : folders.includes(usual) || folders.length === 0 ? usual : folders[0];
+      return p.join(folder, UNIT_NAME);
     }));
 
   async function status() {

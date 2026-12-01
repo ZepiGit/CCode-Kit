@@ -183,10 +183,12 @@ test('linux: the unit goes into the folder the user manager searches, whatever X
     [searched('/srv/cfg'), `/srv/cfg/systemd/user/${UNIT}`],
     // systemctl writes a space as \x20, a backslash as \x5c and every byte of "ü" as its own \xNN.
     [searched('/srv/My\\x20Conf\\x5cig\\x20f\\xc3\\xbcr'), `/srv/My Conf\\ig für/systemd/user/${UNIT}`],
-    // An old systemd without the ".control" folders, an unusable answer and a failing command fall back to ~/.config.
-    ['/home/other/.config/systemd/user /etc/systemd/user\n', `/home/tester/.config/systemd/user/${UNIT}`],
-    ['/srv/cfg/systemd/user.control /etc/systemd/user\n', `/home/tester/.config/systemd/user/${UNIT}`],
+    // An old systemd without the ".control" folders still searches ~/.config; a failing command or an empty answer says nothing.
+    ['/home/tester/.config/systemd/user /etc/systemd/user\n', `/home/tester/.config/systemd/user/${UNIT}`],
     [undefined, `/home/tester/.config/systemd/user/${UNIT}`],
+    ['\n', `/home/tester/.config/systemd/user/${UNIT}`],
+    // A manager started with SYSTEMD_UNIT_PATH searches neither: the unit goes into the folder it searches first.
+    ['/srv/custom-units /srv/more-units\n', `/srv/custom-units/${UNIT}`],
   ]) {
     const { autostart, vfs } = await linuxFixture(t, {
       env: { XDG_CONFIG_HOME: '/tmp/only-in-this-shell' },

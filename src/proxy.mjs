@@ -8,7 +8,6 @@ const BASE = 'https://api.ccode.si/v1';
 const MAX_BODY = 16 * 1024 * 1024;
 const CATALOG_LIMIT = 1024 * 1024;
 const DISCOVERY_TIMEOUT_MS = 15_000;
-const REJECTED_KEY_MESSAGE = 'The upstream provider rejected the configured API key (upstream_invalid_api_key).';
 const KNOWN_CODES = new Set([
   'reasoning_not_supported',
   'invalid_api_key',
@@ -144,7 +143,8 @@ export function describeFailure({ status, code }) {
     ?? 'unusable response';
 }
 
-async function snapshotModels(keys, request, previous = new Map(), rejected = new Set()) {
+// `rejected` maps each key CCode refused to that failure ({ status, code }).
+async function snapshotModels(keys, request, previous = new Map(), rejected = new Map()) {
   const results = await Promise.all(keys.map((key) => fetchCatalog(key, request)));
   const catalogs = new Map(previous);
   const failures = new Set();
@@ -153,7 +153,7 @@ async function snapshotModels(keys, request, previous = new Map(), rejected = ne
     if (result.failure) {
       if (isRejection(result.failure)) {
         // A rejected key must not keep serving the models of its old catalog; a key that only could not be reached keeps it.
-        rejected.add(keys[index]);
+        rejected.set(keys[index], result.failure);
         catalogs.delete(keys[index]);
       } else rejected.delete(keys[index]);
       const { status, code } = result.failure;
@@ -315,7 +315,7 @@ function sendUpstreamError(upstream, res, parsed) {
   if (res.anthropic && status === 403) {
     message = 'CCode refused the request. The model may be temporarily unavailable or not part of your plan.';
   } else if (code === 'invalid_api_key') {
-    message = REJECTED_KEY_MESSAGE;
+    message = 'The upstream provider rejected the configured API key (upstream_invalid_api_key).';
   } else if (code === 'plan_required') {
     message = 'The upstream provider requires an authorized plan or API access for this model (plan_required).';
   } else if (code === 'model_unavailable') {
@@ -340,7 +340,7 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch,
 
   const request = makeRequest(fetcher);
   let lastAttempt = now();
-  const rejected = new Set();
+  const rejected = new Map();
   let { models, catalogs, failedKeyCount } = await snapshotModels(keys, request, new Map(), rejected);
   const modelCount = models.size;
   let lastSuccess = now();
@@ -369,7 +369,6 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch,
   const redact = (text) => secrets.reduce((line, secret) => line.replaceAll(secret, '[key]'), text);
   // One line each: control characters and Unicode line breaks in upstream text become a space.
   const report = (text) => log(`${new Date(now()).toISOString()} ${redact(text).replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ')}`);
-  const everyKeyRejected = () => keys.every((key) => rejected.has(key));
 
   async function handleCompletion(req, res, path) {
     const declared = Number(req.headers['content-length']);
@@ -401,10 +400,12 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch,
       if (res.destroyed || controller.signal.aborted) return;
       if (models.has(body.model) && keys.some((key) => !catalogs.has(key) && !rejected.has(key)) && now() - lastAttempt > 60_000) void refresh();
       if (models.size === 0) {
-        if (!everyKeyRejected()) return noModels(res);
-        // The catalog is empty because the refresh took every rejected key out: say so, as the first rejected request did.
-        report(`${path}: HTTP 401 from the proxy, CCode rejected every stored key`);
-        return sendError(res, 401, { message: REJECTED_KEY_MESSAGE, type: 'authentication_error', code: 'upstream_invalid_api_key' });
+        const refusal = keys.every((key) => rejected.has(key)) && rejected.get(keys[0]);
+        if (!refusal) return noModels(res);
+        // The catalog is empty because the refresh took every refused key out: answer as CCode answered the first key,
+        // an invalid key (401) or a missing plan (403), not as if the plan simply had no models.
+        report(`${path}: HTTP ${refusal.status} from CCode for every stored key${refusal.code ? ` (${refusal.code})` : ''}`);
+        return sendUpstreamError(new Response(null, { status: refusal.status }), res, { error: { code: refusal.code } });
       }
       const entry = models.get(body.model);
       if (!entry) return modelNotFound(res);

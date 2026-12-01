@@ -807,12 +807,25 @@ test('a refresh in which every key is rejected empties the catalog, answers 401 
   assert.equal(later.status, 401);
   assert.equal((await later.json()).error.code, 'upstream_invalid_api_key');
   assert.equal(proxy.chats.length, 0, 'no rejected key is asked');
-  assert.match(lines.at(-1), /\/chat\/completions: HTTP 401 from the proxy, CCode rejected every stored key$/);
+  assert.match(lines.at(-1), /\/chat\/completions: HTTP 401 from CCode for every stored key \(invalid_api_key\)$/);
 
   proxy.update(CATALOGS);
   proxy.advance(60_001);
   assert.equal((await proxy.chat(FREE[0].id)).status, 200);
   assert.deepEqual((await (await proxy.list()).json()).data, FREE);
+});
+
+test('a refresh in which CCode refuses every key for the plan answers 403 plan_required, not an invalid key', async (t) => {
+  const proxy = await refreshingProxy(t);
+  const noPlan = { status: 403, body: { error: { code: 'plan_required' } } };
+  proxy.update({ 'key-one': noPlan, 'key-two': noPlan });
+  proxy.advance(60_001);
+  const refused = await proxy.chat('missing-free');
+  assert.equal(refused.status, 403);
+  const { error } = await refused.json();
+  assert.equal(error.code, 'plan_required');
+  assert.equal(error.type, 'permission_error');
+  assert.equal(proxy.chats.length, 0);
 });
 
 test('a refresh that reaches no key still takes a rejected key out and keeps the unreachable one', async (t) => {
