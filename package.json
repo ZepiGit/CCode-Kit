@@ -1,7 +1,7 @@
 {
   "name": "ccode-kit",
   "version": "0.1.0",
-  "description": "Local Chat Completions-compatible proxy for authorized CCode API keys",
+  "description": "Local OpenAI Chat Completions and Anthropic Messages proxy for authorized CCode API keys",
   "type": "module",
   "bin": {
     "cckit": "src/cli.mjs",

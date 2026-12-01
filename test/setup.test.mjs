@@ -436,6 +436,7 @@ test('a custom port shows up in the base URL, autostart and the printed commands
   assert.deepEqual(autostart.calls, [{ port: 9100 }]);
   assert.equal(harnesses.calls[0].options.baseUrl, 'http://127.0.0.1:9100/v1');
   assert.match(output, /Base URL {3}http:\/\/127\.0\.0\.1:9100\/v1/);
+  assert.match(output, /Anthropic {2}http:\/\/127\.0\.0\.1:9100\n/);
   assert.match(output, /cckit connection --port 9100 /);
   assert.match(output, /cckit setup --port 9100 /);
 
@@ -634,6 +635,7 @@ test('the summary lists the models, the connection details and the commands', as
     '',
     'Connection',
     '  Base URL   http://127.0.0.1:8467/v1',
+    '  Anthropic  http://127.0.0.1:8467',
     `  API key    ${PROXY_KEY}`,
     '  Proxy      not running — start it with: cckit start',
     '',

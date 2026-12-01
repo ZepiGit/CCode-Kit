@@ -3,13 +3,13 @@
 
 Nutze die kostenlosen CCode-Modelle über einen lokalen Proxy im Coding-Assistenten deiner Wahl.
 
-Das Kit startet einen kleinen Proxy auf deinem Rechner. Dein Assistent spricht mit einem lokalen API-Key mit diesem Proxy, und der Proxy leitet jede Anfrage mit einem deiner eigenen CCode-API-Keys an CCode weiter. Du behältst deinen Assistenten und nutzt dein vorhandenes CCode-Kontingent. Der Proxy spricht das OpenAI-Chat-Completions-Format. Jeder Client, der eine Base-URL, einen API-Key und eine Modell-ID annimmt, kann ihn verwenden.
+Das Kit startet einen kleinen Proxy auf deinem Rechner. Dein Assistent spricht mit einem lokalen API-Key mit diesem Proxy, und der Proxy leitet jede Anfrage mit einem deiner eigenen CCode-API-Keys an CCode weiter. Du behältst deinen Assistenten und nutzt dein vorhandenes CCode-Kontingent. Der Proxy spricht OpenAI Chat Completions und Anthropic Messages. Jeder Client, der eine Base-URL, einen API-Key und eine Modell-ID annimmt, kann ihn verwenden.
 
 ## Schritt 1 — Prüfen, was du brauchst
 
 - Einen oder mehrere eigene CCode-API-Keys.
 - [Node.js 24 oder neuer](https://nodejs.org/). Prüfen mit `node --version`. Der Installer aus Schritt 2 prüft es ebenfalls.
-- Einen Coding-Assistenten oder Client, der OpenAI Chat Completions spricht (`POST /v1/chat/completions`).
+- Einen Coding-Assistenten oder Client, der OpenAI Chat Completions (`POST /v1/chat/completions`) oder Anthropic Messages (`POST /v1/messages`) spricht.
 
 Das Kit hat keine npm-Abhängigkeiten. Es wurde unter Linux gebaut und getestet. Unter macOS und Windows sind die Installer, der macOS-LaunchAgent und die geplante Windows-Aufgabe nach der Dokumentation der Plattformen geschrieben und auf diesen Systemen noch nicht gelaufen.
 
@@ -90,6 +90,7 @@ Models (7)
 
 Connection
   Base URL   http://127.0.0.1:8467/v1
+  Anthropic  http://127.0.0.1:8467
   API key    cckit_<dein lokaler Proxy-Key>
   Proxy      running in the background, starts automatically
 
@@ -130,7 +131,8 @@ cckit start
 ```text
 CCode-Kit proxy is running.
 Chat Completions base URL: http://127.0.0.1:8467/v1
-Run "cckit connection --port 8467" to print the base URL and local API key.
+Anthropic Messages base URL: http://127.0.0.1:8467
+Run "cckit connection --port 8467" to print the base URLs and local API key.
 The model catalog refreshes automatically; stored key changes need a restart.
 ```
 
@@ -143,6 +145,7 @@ cckit connection
 ```text
 Chat Completions base URL: http://127.0.0.1:8467/v1
 Local API key: cckit_<dein lokaler Proxy-Key>
+Anthropic Messages base URL: http://127.0.0.1:8467
 ```
 
 Um den Proxy statt in einem Terminal bei der Anmeldung im Hintergrund zu starten, führe `cckit autostart enable` aus.
@@ -186,11 +189,37 @@ Jeder andere Client, der einen eigenen OpenAI-kompatiblen Anbieter akzeptiert, b
 | API-Key | der lokale Key aus `cckit connection` |
 | Modell | eine der IDs aus `GET /v1/models` |
 
-Am 30.11.2026 bot CCode diese sieben kostenlosen Modelle an: `glm-5.3-free`, `glm-5.4-free`, `glm-5.3-flash-free`, `kimi-k3.1-pro-free`, `deepseek-v4.1-flash-free`, `qwen-4-max-free` und `qwen-3.8-max-free`. Die Liste ändert sich; der Proxy bietet immer an, was CCode beim Start anbietet.
+Am 30.11.2026 bot CCode diese sieben kostenlosen Modelle an: `glm-5.3-free`, `glm-5.4-free`, `glm-5.3-flash-free`, `kimi-k3.1-pro-free`, `deepseek-v4.1-flash-free`, `qwen-4-max-free` und `qwen-3.8-max-free`. Die Liste ändert sich; der Proxy aktualisiert seinen Katalog automatisch.
 
-Der Proxy bietet nur Chat Completions an. Assistenten, die die Anthropic-Messages-API oder die OpenAI-Responses-API voraussetzen, können ihn nicht direkt nutzen.
+### Anthropic-Clients und Claude Code
+
+Anthropic-Clients brauchen diese drei Werte von Hand; die Base-URL enthält kein `/v1`, weil der Client `/v1/messages` anhängt:
+
+| Einstellung | Wert |
+| --- | --- |
+| Base-URL | `http://127.0.0.1:8467` |
+| API-Key oder Auth-Token | der lokale Key aus `cckit connection` |
+| Modell | eine der IDs aus `GET /v1/models` |
+
+Claude Code zum Beispiel für eine einzelne Sitzung in einer POSIX-Shell starten:
+
+```sh
+ANTHROPIC_BASE_URL=http://127.0.0.1:8467 \
+ANTHROPIC_AUTH_TOKEN='cckit_<dein lokaler Proxy-Key>' \
+ANTHROPIC_MODEL=glm-5.3-flash-free \
+ANTHROPIC_DEFAULT_HAIKU_MODEL=glm-5.3-flash-free \
+ANTHROPIC_DEFAULT_SONNET_MODEL=glm-5.3-flash-free \
+ANTHROPIC_DEFAULT_OPUS_MODEL=glm-5.3-flash-free \
+claude
+```
+
+`ANTHROPIC_DEFAULT_HAIKU_MODEL` wählt auch das kleine Modell für Hintergrundaufrufe ([Claude-Code-Referenz](https://code.claude.com/docs/en/env-vars)). `ANTHROPIC_DEFAULT_SONNET_MODEL` und `ANTHROPIC_DEFAULT_OPUS_MODEL` ordnen auch diese Aliase einem freien Modell zu, damit Subagenten oder `/model` keine unbekannten `claude-*`-IDs senden. Claude Code zeigt einen harmlosen Hinweis, dass es das Modell nicht erkennt und ein Kontextfenster von 1 Million Tokens annimmt; die kostenlosen Modelle haben ungefähr diese Fenstergröße. Das ist eine manuelle Einrichtung: `cckit harness` hat keinen Claude-Code-Eintrag. Anthropic unterstützt das Routing von Claude Code zu Nicht-Claude-Modellen nicht; die Kompatibilität hängt von Client und Modell ab.
+
+Sende auch auf der Messages-Route `max_tokens`: Ohne Begrenzung reserviert eine Streaming-Anfrage das ganze 5-Stunden-Fenster, bis sie endet. `count_tokens` liefert CCodes Schätzung, keine garantierte exakte Tokenzahl. Fehler auf der Anthropic-Route haben Anthropics Fehlerformat. Die OpenAI-Responses-API wird weiterhin nicht angeboten.
 
 ## Der Proxy
+
+Endpunkte: `GET /v1/models`, `GET /v1/models/<id>`, `POST /v1/chat/completions`, `POST /v1/messages` und `POST /v1/messages/count_tokens`. Alle akzeptieren den lokalen Key als `Authorization: Bearer` oder `x-api-key`.
 
 ```sh
 cckit setup                  # geführtes Setup: Keys, Autostart, Assistenten
@@ -234,9 +263,9 @@ Der Hintergrund-Proxy liest seine Keys aus demselben Ordner wie die `cckit`-Befe
 
 **Modellkatalog.** Beim Start fragt der Proxy mit jedem gespeicherten Key den Modellkatalog von CCode ab und behält die Modelle, deren ID auf `-free` endet. Jedes Modell wird mit CCodes eigenen Metadaten ausgeliefert, unverändert: Kontextfenster, maximale Ausgabe, Preise und Fähigkeiten. Die Modellliste aktualisiert sich automatisch: bei Anfragen nach unbekannten Modellen höchstens einmal pro Minute (die Anfrage wartet darauf) und beim Abrufen einer über eine Stunde alten Liste im Hintergrund. Solange ein gespeicherter Key noch keinen Katalog hat, stoßen auch Chat-Anfragen nach bekannten Modellen eine Aktualisierung im Hintergrund an, höchstens einmal pro Minute, sofern CCode den Key nicht abgelehnt hat. Abgelehnte Keys werden nur bei den anderen Aktualisierungsauslösern erneut abgefragt. Erfolgreich abgefragte Keys erhalten den neuen Katalog; für fehlgeschlagene Keys bleibt der bisherige erhalten. So erscheinen neue Modelle und nicht mehr angebotene verschwinden. Änderungen an gespeicherten Keys brauchen weiterhin einen Neustart. Die mit `cckit harness add` geschriebenen Modelllisten der Assistenten bleiben Momentaufnahmen. Ein Modell wird nur über einen Key geschickt, in dessen Katalog es stand. Kann kein Key den Katalog lesen, startet der Proxy nicht und nennt den Grund.
 
-**Key-Rotation.** Jede Anfrage nutzt den ersten gespeicherten Key ohne Cooldown. Eine erfolgreiche Antwort setzt einen Key nie auf Cooldown. Nach einem Nutzungslimit-Fehler bekommt der Key einen Cooldown bis zu der Reset-Zeit, die CCode in den `x-ccode-limit-*`-Headern, `GET /v1/limits` oder `Retry-After` nennt, und die Anfrage geht an den nächsten Key. Braucht eine Anfrage einen Key mit Cooldown, prüft der Proxy ihn einmal pro Minute bei CCode erneut und beendet den Cooldown, wenn Credits verfügbar sind: CCode zählt die größtmögliche Antwort einer laufenden Streaming-Anfrage bis zu deren Ende als verbraucht. Sende `max_tokens` (die mit `cckit harness add` geschriebenen Assistenten-Einträge tun das, auf 32000 Ausgabe-Tokens begrenzt); sonst reserviert eine Streaming-Anfrage das ganze 5-Stunden-Fenster und parallele Anfragen auf diesem Key werden bis zu ihrem Ende abgelehnt. Haben alle Keys Cooldown, antwortet der Proxy mit HTTP 429 `insufficient_quota` und `Retry-After` bis zum nächsten Reset oder zur erneuten Prüfung (höchstens eine Minute) und nennt den frühesten tatsächlichen Reset in der Meldung. Cooldowns liegen nur im Speicher und enden, wenn der Proxy stoppt.
+**Key-Rotation.** Jede Anfrage nutzt den ersten gespeicherten Key ohne Cooldown. Eine erfolgreiche Antwort setzt einen Key nie auf Cooldown. Bei einem 429 ohne Fehlercode (jeder 429 auf der Anthropic-Route, ein solcher 429 bei Chat Completions) fragt der Proxy CCodes Limits für den Key ab; die Antwort wird fünf Sekunden lang wiederverwendet. Ein aufgebrauchtes Fenster führt zu Cooldown und zum nächsten Key, andernfalls wird die Fehlerantwort mit ihrem `Retry-After` weitergegeben. Nach einem Nutzungslimit-Fehler bekommt der Key einen Cooldown bis zu der Reset-Zeit, die CCode in den `x-ccode-limit-*`-Headern, `GET /v1/limits` oder `Retry-After` nennt, und die Anfrage geht an den nächsten Key. Braucht eine Anfrage einen Key mit Cooldown, prüft der Proxy ihn einmal pro Minute bei CCode erneut und beendet den Cooldown, wenn Credits verfügbar sind: CCode zählt die größtmögliche Antwort einer laufenden Streaming-Anfrage bis zu deren Ende als verbraucht. Sende `max_tokens` (die mit `cckit harness add` geschriebenen Assistenten-Einträge tun das, auf 32000 Ausgabe-Tokens begrenzt); sonst reserviert eine Streaming-Anfrage das ganze 5-Stunden-Fenster und parallele Anfragen auf diesem Key werden bis zu ihrem Ende abgelehnt. Haben alle Keys Cooldown, antwortet der Proxy mit HTTP 429 `insufficient_quota` und `Retry-After` bis zum nächsten Reset oder zur erneuten Prüfung (höchstens eine Minute) und nennt den frühesten tatsächlichen Reset in der Meldung. Cooldowns liegen nur im Speicher und enden, wenn der Proxy stoppt.
 
-**Fehler.** Andere Fehler von CCode werden mit ihrem HTTP-Status und ihrem Fehlercode weitergegeben, zum Beispiel `rate_limit_exceeded` oder `concurrency_limit_exceeded`. `model_unavailable` bedeutet, dass CCode das Modell vorübergehend abgeschaltet hat: ein anderes Modell verwenden. Dabei gibt es weder Key-Rotation noch Cooldown. Der Proxy schreibt eine eigene Fehlermeldung. Von CCodes Headern wird nur ein numerischer `Retry-After` weitergegeben.
+**Fehler.** Die Anthropic-Routen antworten mit `{"type":"error","error":{"type":"…","message":"…"}}`, ohne `code`; ein 403 kann ein vorübergehend nicht verfügbares Modell oder fehlenden Tarifzugriff bedeuten. Andere Fehler auf der Chat-Completions-Route werden mit ihrem HTTP-Status und ihrem Fehlercode weitergegeben, zum Beispiel `rate_limit_exceeded` oder `concurrency_limit_exceeded`. `model_unavailable` bedeutet, dass CCode das Modell vorübergehend abgeschaltet hat: ein anderes Modell verwenden. Dabei gibt es weder Key-Rotation noch Cooldown. Der Proxy schreibt eine eigene Fehlermeldung. Von CCodes Headern wird nur ein numerischer `Retry-After` weitergegeben.
 
 **Streaming und Grenzen.** Gestreamte (`"stream": true`) und normale Antworten werden unverändert durchgereicht. Request-Bodys sind auf 16 MiB begrenzt. Trennt dein Client die Verbindung, wird die Anfrage an CCode abgebrochen.
 
@@ -247,10 +276,11 @@ Der Hintergrund-Proxy liest seine Keys aus demselben Ordner wie die `cckit`-Befe
 - **`No CCode API keys stored`:** `cckit setup` ausführen oder einen Key mit `cckit keys add <name>` hinzufügen.
 - **`cckit setup needs an interactive terminal`:** in einem Terminalfenster ausführen. Ohne Terminal die Schritte selbst ausführen: `cckit keys add <name> --stdin`, `cckit autostart enable` und `cckit harness add <id>`.
 - **`model discovery failed for all N key(s)`:** die Keys prüfen. Die Meldung nennt HTTP-Status und Fehlercode jedes Fehlschlags, nie den Key.
-- **`model_not_found` vom Proxy:** die Modell-ID steht nicht im aktuellen Katalog. Der Proxy versucht bei unbekannten Modellen höchstens einmal pro Minute eine Aktualisierung und erneuert eine über eine Stunde alte Liste beim Abruf im Hintergrund. `GET /v1/models` prüfen und bei gerade hinzugefügten Modellen nach einer Minute erneut versuchen. Mit `cckit harness add <id>` die Momentaufnahme eines Assistenten erneuern; nur Änderungen an gespeicherten Keys brauchen einen Proxy-Neustart.
-- **HTTP 429 `insufficient_quota`:** alle Keys haben Cooldown. Nach `Retry-After` erneut versuchen (höchstens eine Minute); `cckit limits` zeigt, ob das Zeitfenster wirklich aufgebraucht ist. Während eine Anfrage streamt, kann auch dort das 5-Stunden-Fenster als aufgebraucht erscheinen, weil CCode die größtmögliche Antwort bis zum Stream-Ende reserviert.
-- **HTTP 401 `invalid_api_key` vom Proxy:** dein Client schickt den falschen lokalen Key. Erneut aus `cckit connection` kopieren.
-- **HTTP 401 `upstream_invalid_api_key`:** CCode hat einen deiner gespeicherten Keys abgelehnt. Entfernen und den aktuellen hinzufügen, danach `cckit autostart restart` ausführen, falls der Proxy im Hintergrund läuft.
+- **`model_not_found` (Chat Completions) oder `not_found_error` (Messages) vom Proxy:** die Modell-ID steht nicht im aktuellen Katalog. Der Proxy versucht bei unbekannten Modellen höchstens einmal pro Minute eine Aktualisierung und erneuert eine über eine Stunde alte Liste beim Abruf im Hintergrund. `GET /v1/models` prüfen und bei gerade hinzugefügten Modellen nach einer Minute erneut versuchen. Mit `cckit harness add <id>` die Momentaufnahme eines Assistenten erneuern; nur Änderungen an gespeicherten Keys brauchen einen Proxy-Neustart.
+- **HTTP 429 `insufficient_quota` (Chat Completions) oder `rate_limit_error` mit „No upstream key is currently usable“ (Messages):** alle Keys haben Cooldown. Nach `Retry-After` erneut versuchen (höchstens eine Minute); `cckit limits` zeigt, ob das Zeitfenster wirklich aufgebraucht ist. Während eine Anfrage streamt, kann auch dort das 5-Stunden-Fenster als aufgebraucht erscheinen, weil CCode die größtmögliche Antwort bis zum Stream-Ende reserviert.
+- **HTTP 401 `invalid_api_key` (Chat Completions) oder `authentication_error` mit „Invalid API key“ (Messages) vom Proxy:** dein Client schickt den falschen lokalen Key. Erneut aus `cckit connection` kopieren.
+- **HTTP 401 `upstream_invalid_api_key` (Chat Completions) oder `authentication_error` mit einer Upstream-HTTP-Meldung (Messages):** CCode hat einen deiner gespeicherten Keys abgelehnt. Entfernen und den aktuellen hinzufügen, danach `cckit autostart restart` ausführen, falls der Proxy im Hintergrund läuft.
+- **HTTP 403 `permission_error` bei Messages:** CCode hat die Anfrage abgelehnt. Ein anderes Modell versuchen oder den Tarif prüfen; die Antwort unterscheidet diese Ursachen nicht.
 - **`Autostart is not available here`:** die Meldung nennt den Grund. Unter Linux braucht Autostart eine systemd-Benutzersitzung. Container und WSL ohne systemd haben keine; unter WSL systemd mit `systemd=true` unter `[boot]` in `/etc/wsl.conf` aktivieren. Unter macOS braucht Autostart eine Desktop-Anmeldesitzung, also das Setup im Terminal am Mac selbst ausführen, nicht über SSH. Unter Windows braucht es `schtasks.exe` und `wscript.exe`. Bis Autostart funktioniert, den Proxy selbst mit `cckit start` starten.
 - **`cckit` wird nach der Installation nicht gefunden:** der Ordner mit dem Befehl steht nicht in deinem `PATH`. Der Installer gibt die Zeile aus, die ihn hinzufügt. Nach dem Hinzufügen ein neues Terminal öffnen.
 - **`running scripts is disabled on this system` in Windows PowerShell:** npm legt `cckit.ps1` neben `cckit.cmd` an, und PowerShell bevorzugt die `.ps1`. Die Standard-Ausführungsrichtlinie auf Windows-Client-Editionen, `Restricted`, lehnt sie ab, und `npm` scheitert genauso. Stattdessen `cckit.cmd` und `npm.cmd` eingeben (zum Beispiel `cckit.cmd setup`), die Befehle in der Eingabeaufforderung ausführen oder lokale Skripte für deinen Benutzer erlauben mit `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`. Das Kit ändert die Richtlinie nicht selbst.

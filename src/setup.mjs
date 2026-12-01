@@ -279,6 +279,7 @@ function printSummary(context) {
   out('');
   out(style.bold('Connection'));
   out(`  Base URL   ${baseUrl}`);
+  out(`  Anthropic  http://127.0.0.1:${port}`);
   out(`  API key    ${proxyKey}`);
   out(`  Proxy      ${proxyLine}`);
   out('');

@@ -52,8 +52,8 @@ function makeFetch(catalogs, chat) {
         headers: { 'content-type': 'application/json', ...headers },
       });
     }
-    if (pathname === '/v1/chat/completions') {
-      calls.chat.push({ key, init });
+    if (['/v1/chat/completions', '/v1/messages', '/v1/messages/count_tokens'].includes(pathname)) {
+      calls.chat.push({ key, init, path: pathname });
       return chat
         ? chat(init)
         : new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
@@ -989,6 +989,205 @@ test('measured concurrency errors retain Retry-After and do not rotate', async (
   assert.equal(response.headers.get('retry-after'), '1');
   assert.equal((await response.json()).error.code, 'concurrency_limit_exceeded');
   assert.equal(calls.chat.length, 1);
+});
+
+const messageReply = '{"id":"msg_req_test","type":"message","role":"assistant","model":"glm-5.3-flash-free","content":[{"type":"thinking","thinking":"reason","signature":""},{"type":"text","text":"ok"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":331,"output_tokens":33,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cost":0.000067}}';
+const messagesAuth = { 'x-api-key': PROXY_KEY };
+
+function assertAnthropic(body, type) {
+  assert.deepEqual(Object.keys(body).sort(), ['error', 'type']);
+  assert.equal(body.type, 'error');
+  assert.deepEqual(Object.keys(body.error).sort(), ['message', 'type']);
+  assert.equal(body.error.type, type);
+  assert.equal(typeof body.error.message, 'string');
+}
+
+test('Messages and token estimates forward exact bodies and only the gateway headers', async (t) => {
+  for (const [route, payload] of [['messages', messageReply], ['messages/count_tokens', '{"input_tokens":16,"estimated":true}']]) {
+    const { base, calls } = await launch(t, CATALOGS, () => new Response(payload, { headers: { 'content-type': 'application/json' } }));
+    const raw = '{ "model": "' + FREE[0].id + '", "max_tokens": 2000, "messages": [{"role":"user","content":"héllo 世界"}], "tools":[], "thinking":{"type":"enabled","budget_tokens":1024} }';
+    const response = await fetch(base + '/v1/' + route + '?beta=true', {
+      method: 'POST', headers: { ...messagesAuth, 'anthropic-version': '2023-06-01', 'anthropic-beta': 'client-beta', 'content-type': 'application/json' }, body: raw,
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), 'application/json');
+    assert.equal(await response.text(), payload);
+    assert.equal(calls.chat.length, 1);
+    assert.equal(calls.chat[0].path, '/v1/' + route);
+    assert.equal(calls.chat[0].init.body, raw);
+    assert.equal(calls.chat[0].key, 'key-one');
+    assert.deepEqual(calls.chat[0].init.headers, {
+      'content-type': 'application/json', authorization: 'Bearer key-one', 'user-agent': 'Bun/1.4.2',
+    });
+  }
+});
+
+test('Messages SSE events are passed through byte-identically', async (t) => {
+  const events = 'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_test","type":"message"}}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n';
+  const { base, calls } = await launch(t, CATALOGS, () => new Response(events, { status: 201, headers: { 'content-type': 'text/event-stream; charset=utf-8' } }));
+  const response = await fetch(base + '/v1/messages', { method: 'POST', headers: messagesAuth, body: chatBody(FREE[0].id, { stream: true, max_tokens: 2000 }) });
+  assert.equal(response.status, 201);
+  assert.equal(response.headers.get('content-type'), 'text/event-stream; charset=utf-8');
+  assert.equal(await response.text(), events);
+  assert.equal(calls.chat[0].path, '/v1/messages');
+});
+
+test('both local credentials authenticate every route and invalid credentials use the route error shape', async (t) => {
+  const { base } = await launch(t);
+  for (const route of ['/v1/models', '/v1/models/' + FREE[0].id, '/v1/chat/completions', '/v1/messages', '/v1/messages/count_tokens']) {
+    const options = route.includes('models') ? {} : { method: 'POST', body: chatBody(FREE[0].id) };
+    for (const headers of [auth, messagesAuth]) {
+      assert.equal((await fetch(base + route, { ...options, headers })).status, 200, route);
+    }
+    const response = await fetch(base + route, { ...options, headers: { 'x-api-key': 'wrong' } });
+    assert.equal(response.status, 401);
+    const body = await response.json();
+    if (route.startsWith('/v1/messages')) assertAnthropic(body, 'authentication_error');
+    else assert.equal(body.error.code, 'invalid_api_key');
+  }
+});
+
+test('Messages local validation errors all have Anthropic shape', async (t) => {
+  const { base, calls } = await launch(t);
+  for (const route of ['/v1/messages', '/v1/messages/count_tokens']) {
+    for (const body of ['junk', '[]', '{}', '{"model":5}']) {
+      const response = await fetch(base + route, { method: 'POST', headers: messagesAuth, body });
+      assert.equal(response.status, 400);
+      assertAnthropic(await response.json(), 'invalid_request_error');
+    }
+    const method = await fetch(base + route, { headers: messagesAuth });
+    assert.equal(method.status, 405);
+    assert.equal(method.headers.get('allow'), 'POST');
+    assertAnthropic(await method.json(), 'invalid_request_error');
+    const unknown = await fetch(base + route, { method: 'POST', headers: messagesAuth, body: chatBody('missing-free') });
+    assert.equal(unknown.status, 404);
+    assertAnthropic(await unknown.json(), 'not_found_error');
+  }
+  const notFound = await fetch(base + '/v1/messages/no-such-route', { headers: messagesAuth });
+  assertAnthropic(await notFound.json(), 'not_found_error');
+  assert.equal(calls.chat.length, 0);
+  const large = await new Promise((resolve, reject) => {
+    const request = http.request(base + '/v1/messages', { method: 'POST', headers: { ...messagesAuth, 'content-length': 16 * 1024 * 1024 + 1 } }, (response) => {
+      let text = '';
+      response.on('data', (chunk) => { text += chunk; });
+      response.on('end', () => resolve({ status: response.statusCode, body: JSON.parse(text) }));
+    });
+    request.on('error', reject);
+    request.end();
+  });
+  assert.equal(large.status, 413);
+  assertAnthropic(large.body, 'request_too_large');
+  const empty = await launch(t, { 'key-one': { body: { data: [] } }, 'key-two': { body: { data: [] } } });
+  const noModels = await fetch(empty.base + '/v1/messages', { method: 'POST', headers: messagesAuth, body: chatBody('missing-free') });
+  assert.equal(noModels.status, 404);
+  assertAnthropic(await noModels.json(), 'not_found_error');
+});
+
+test('Messages unknown models use the same awaited catalog refresh', async (t) => {
+  let at = 0;
+  const catalogs = structuredClone(CATALOGS);
+  const { base, calls } = await launch(t, catalogs, undefined, { now: () => at });
+  const added = row('messages-added-free');
+  catalogs['key-one'] = { body: { data: [added] } };
+  at = 60_001;
+  const response = await fetch(base + '/v1/messages', { method: 'POST', headers: messagesAuth, body: chatBody(added.id) });
+  assert.equal(response.status, 200);
+  assert.equal(calls.models.length, 4);
+  assert.equal(calls.chat[0].path, '/v1/messages');
+  const missing = await fetch(base + '/v1/messages', { method: 'POST', headers: messagesAuth, body: chatBody('missing-free') });
+  assert.equal(missing.status, 404);
+  assertAnthropic(await missing.json(), 'not_found_error');
+  assert.equal(calls.models.length, 4);
+});
+
+test('Messages upstream refusals are sanitized into Anthropic status types', async (t) => {
+  for (const [status, type] of [[401, 'authentication_error'], [403, 'permission_error'], [404, 'not_found_error'], [500, 'api_error'], [529, 'overloaded_error']]) {
+    const { base, calls } = await launch(t, CATALOGS, () => Response.json({ type: 'error', error: { type, message: 'secret provider prose' } }, { status }));
+    const response = await fetch(base + '/v1/messages', { method: 'POST', headers: messagesAuth, body: chatBody(FREE[0].id) });
+    assert.equal(response.status, status);
+    const body = await response.json();
+    assertAnthropic(body, type);
+    assert.ok(!JSON.stringify(body).includes('secret provider prose'));
+    if (status === 403) assert.match(body.error.message, /CCode refused.*temporarily unavailable.*plan/);
+    assert.equal(calls.chat.length, 1);
+  }
+});
+
+test('Messages network failures use sanitized Anthropic API errors', async (t) => {
+  const { base } = await launch(t, CATALOGS, () => { throw new Error('provider secret'); });
+  const response = await fetch(base + '/v1/messages', { method: 'POST', headers: messagesAuth, body: chatBody(FREE[0].id) });
+  assert.equal(response.status, 502);
+  const body = await response.json();
+  assertAnthropic(body, 'api_error');
+  assert.equal(body.error.message, 'Upstream request failed');
+});
+
+test('Messages uncoded quota errors rotate and shared cooldowns produce Anthropic local 429s', async (t) => {
+  const now = Date.parse('2026-12-01T00:00:00Z');
+  const reset = '2026-12-01T05:06:43.461Z';
+  const calls = [];
+  let exhaustBoth = false;
+  const { fetcher: catalogs } = makeFetch(CATALOGS);
+  const fetcher = async (url, init) => {
+    if (url.endsWith('/models')) return catalogs(url, init);
+    const key = init.headers.authorization.slice(7);
+    calls.push({ path: new URL(url).pathname, key });
+    if (url.endsWith('/limits')) return Response.json({ windows: { five_hour: { used: 2, limit: 2, remaining: 0, resets_at: reset } } });
+    if (key === 'key-two' && !exhaustBoth) return new Response(messageReply);
+    return Response.json({ type: 'error', error: { type: 'rate_limit_error', message: 'You have reached your free 5-hour usage limit.' } }, { status: 429, headers: { 'retry-after': '17967' } });
+  };
+  const { base } = await launch(t, CATALOGS, undefined, { fetcher, now: () => now });
+  const send = () => fetch(base + '/v1/messages', { method: 'POST', headers: messagesAuth, body: chatBody(FREE[0].id) });
+  assert.equal((await send()).status, 200);
+  assert.deepEqual(calls.map(({ key, path }) => [key, path]), [['key-one', '/v1/messages'], ['key-one', '/v1/limits'], ['key-two', '/v1/messages']]);
+  calls.length = 0;
+  exhaustBoth = true;
+  const response = await send();
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get('retry-after'), '60');
+  const body = await response.json();
+  assertAnthropic(body, 'rate_limit_error');
+  assert.ok(body.error.message.includes(reset));
+  assert.ok(!body.error.message.includes('You have reached'));
+  assert.deepEqual(calls.map(({ key, path }) => [key, path]), [['key-two', '/v1/messages'], ['key-two', '/v1/limits']]);
+});
+
+test('Messages concurrency errors with available credits stay terminal and retain Retry-After', async (t) => {
+  const calls = [];
+  const { fetcher: catalogs } = makeFetch(CATALOGS);
+  const { base } = await launch(t, CATALOGS, undefined, { fetcher: async (url, init) => {
+    if (url.endsWith('/models')) return catalogs(url, init);
+    calls.push({ path: new URL(url).pathname, key: init.headers.authorization.slice(7) });
+    if (url.endsWith('/limits')) return Response.json({ windows: { five_hour: { remaining: 1.94, resets_at: null } } });
+    return Response.json({ type: 'error', error: { type: 'rate_limit_error', message: 'Too many concurrent requests (limit 4).' } }, { status: 429, headers: { 'retry-after': '1' } });
+  } });
+  for (let i = 0; i < 2; i++) {
+    const response = await fetch(base + '/v1/messages/count_tokens', { method: 'POST', headers: messagesAuth, body: chatBody(FREE[0].id) });
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get('retry-after'), '1');
+    assertAnthropic(await response.json(), 'rate_limit_error');
+  }
+  assert.deepEqual(calls.map(({ key, path }) => [key, path]), [
+    ['key-one', '/v1/messages/count_tokens'], ['key-one', '/v1/limits'], ['key-one', '/v1/messages/count_tokens'],
+  ]);
+});
+
+test('disconnecting a Messages stream cancels its upstream request', async (t) => {
+  const aborted = deferred();
+  let signal;
+  const { base } = await launch(t, CATALOGS, (init) => {
+    signal = init.signal;
+    return new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(new TextEncoder().encode('event: message_start\ndata: {}\n\n'));
+      signal.addEventListener('abort', () => { controller.close(); aborted.resolve(); }, { once: true });
+    } }), { headers: { 'content-type': 'text/event-stream' } });
+  });
+  const controller = new AbortController();
+  const response = await fetch(base + '/v1/messages', { method: 'POST', headers: messagesAuth, body: chatBody(FREE[0].id, { stream: true }), signal: controller.signal });
+  await response.body.getReader().read();
+  controller.abort();
+  await aborted.promise;
+  assert.equal(signal.aborted, true);
 });
 
 test('startProxy reports a port that is already in use as EADDRINUSE', async (t) => {

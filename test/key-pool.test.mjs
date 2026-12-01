@@ -667,6 +667,98 @@ test('reaching the reset ends a cooldown without asking limits', async () => {
   assert.equal(box.calls.filter(({ path }) => path === '/limits').length, 0);
 });
 
+for (const path of ['/chat/completions', '/messages', '/messages/count_tokens']) {
+  test(path + ' classifies an uncoded 429 from limits and preserves the selected path', async () => {
+    const clock = makeClock();
+    const reset = new Date(START + 600_000).toISOString();
+    const { request, calls } = harness({
+      [KEY_A]: (route) => route === '/limits'
+        ? json({ windows: { five_hour: { remaining: 0, resets_at: reset } } })
+        : json({ type: 'error', error: { type: 'rate_limit_error', message: 'opaque prose' } }, 429, { 'retry-after': '17967' }),
+      [KEY_B]: () => json({ served: KEY_B }),
+    });
+    const pool = createKeyPool({ keys: [KEY_A, KEY_B], request, now: clock.now });
+    assert.equal(await served(await pool.complete('{}', { path })), KEY_B);
+    assert.equal(await served(await pool.complete('{}', { path })), KEY_B);
+    assert.deepEqual(calls.map(({ key, path: route }) => [key, route]), [[KEY_A, path], [KEY_A, '/limits'], [KEY_B, path], [KEY_B, path]]);
+  });
+}
+
+for (const [label, limits] of [
+  ['available credits', () => json({ windows: { five_hour: { remaining: 1.94 } } })],
+  ['HTTP failure', () => json({}, 503)],
+  ['network failure', () => { throw new Error('offline'); }],
+  ['unusable body', () => new Response('junk')],
+]) {
+  test('uncoded 429 with ' + label + ' stays terminal without reading message prose', async () => {
+    const body = { type: 'error', error: { type: 'rate_limit_error', message: 'You have reached your free 5-hour usage limit.' } };
+    const { request, calls } = harness({ [KEY_A]: (path) => path === '/limits' ? limits() : json(body, 429, { 'retry-after': '1' }) });
+    const pool = createKeyPool({ keys: [KEY_A, KEY_B], request });
+    for (let i = 0; i < 2; i++) {
+      const answer = await pool.complete('{}', { path: '/messages' });
+      assert.equal(answer.status, 429);
+      assert.equal(answer.headers.get('retry-after'), '1');
+      assert.deepEqual(await answer.json(), body);
+    }
+    assert.deepEqual(calls.map(({ path }) => path), ['/messages', '/limits', '/messages']);
+  });
+}
+
+test('uncoded 429 storms share limits per key and cache answers for five seconds', async () => {
+  const clock = makeClock();
+  let release;
+  let began;
+  const started = new Promise((resolve) => { began = resolve; });
+  const pending = new Promise((resolve) => { release = resolve; });
+  let limitsCalls = 0;
+  const { request } = harness({ [KEY_A]: (path) => {
+    if (path === '/limits') {
+      limitsCalls++;
+      began();
+      return limitsCalls === 1 ? pending : json({ windows: { five_hour: { remaining: 1.94 } } });
+    }
+    return json({ type: 'error', error: { type: 'rate_limit_error', message: 'Too many concurrent requests (limit 4).' } }, 429, { 'retry-after': '1' });
+  } });
+  const pool = createKeyPool({ keys: [KEY_A], request, now: clock.now });
+  const storm = Array.from({ length: 8 }, () => pool.complete('{}', { path: '/messages' }));
+  await started;
+  assert.equal(limitsCalls, 1);
+  release(json({ windows: { five_hour: { remaining: 1.94 } } }));
+  for (const response of await Promise.all(storm)) {
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get('retry-after'), '1');
+  }
+  assert.equal(limitsCalls, 1);
+  clock.advance(4999);
+  await pool.complete('{}', { path: '/messages/count_tokens' });
+  assert.equal(limitsCalls, 1);
+  clock.advance(1);
+  await pool.complete('{}', { path: '/messages' });
+  assert.equal(limitsCalls, 2);
+});
+
+test('Messages non-429 refusals stay terminal even with quota-like types', async () => {
+  const { request, calls } = harness({ [KEY_A]: () => quota({}, { status: 403 }) });
+  const pool = createKeyPool({ keys: [KEY_A, KEY_B], request });
+  const response = await pool.complete('{}', { path: '/messages' });
+  assert.equal(response.status, 403);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, '/messages');
+});
+
+test('uncoded Messages quota without reset uses Retry-After provisionally', async () => {
+  const clock = makeClock();
+  const { request } = harness({ [KEY_A]: (path) => path === '/limits'
+    ? json({ windows: { five_hour: { remaining: 0, resets_at: null } } })
+    : json({ type: 'error', error: { type: 'rate_limit_error', message: 'opaque' } }, 429, { 'retry-after': '17967' }),
+  });
+  const pool = createKeyPool({ keys: [KEY_A], request, now: clock.now });
+  const answer = await pool.complete('{}', { path: '/messages' });
+  assert.equal(answer.status, 429);
+  assert.equal(answer.headers.get('retry-after'), '60');
+  assert.ok((await answer.json()).error.message.includes(new Date(START + 17967_000).toISOString()));
+});
+
 test('an oversized never-closing error body is bounded and does not hang', async () => {
   const clock = makeClock();
   const chunk = new Uint8Array(8192).fill(120);

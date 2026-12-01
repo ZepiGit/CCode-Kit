@@ -119,7 +119,8 @@ test('proxy key is stable, high-entropy, and separate from stored upstream keys'
 
   const first = await run(['connection'], { config });
   assert.equal(first.code, 0, first.stderr);
-  assert.equal(first.stdout.trim().split('\n').length, 2);
+  assert.equal(first.stdout.trim().split('\n').length, 3);
+  assert.equal(first.stdout.trim().split('\n')[2], 'Anthropic Messages base URL: http://127.0.0.1:8467');
   assert.match(first.stdout, /Chat Completions base URL: http:\/\/127\.0\.0\.1:8467\/v1/);
   const keyLine = first.stdout.split('\n').find((line) => line.startsWith('Local API key: '));
   assert.ok(keyLine, first.stdout);
@@ -131,6 +132,7 @@ test('proxy key is stable, high-entropy, and separate from stored upstream keys'
 
   const second = await run(['connection', '--port', '9123'], { config });
   assert.equal(second.code, 0, second.stderr);
+  assert.match(second.stdout, /Anthropic Messages base URL: http:\/\/127\.0\.0\.1:9123\n/);
   assert.match(second.stdout, /http:\/\/127\.0\.0\.1:9123\/v1/);
   assert.match(second.stdout, new RegExp(`Local API key: ${proxyKey}`));
   assert.ok(!second.stdout.includes(secret));
@@ -255,6 +257,9 @@ export async function discoverModels(keys) {
 export async function checkKey() {
   throw new Error('unused');
 }
+export async function startProxy() {
+  return { modelCount: 2, failedKeyCount: 0 };
+}
 `,
   harnesses: `${FAKE_PREAMBLE}
 export const HARNESSES = [
@@ -358,9 +363,21 @@ test('--help documents every command and no longer says nothing is installed', a
   ]) {
     assert.ok(result.stdout.includes(usage), usage);
   }
+  assert.match(result.stdout, /OpenAI Chat Completions and Anthropic Messages/);
+  assert.match(result.stdout, /OpenAI Responses API is not offered/);
   assert.match(result.stdout, /"cckit start" exits with code 78 when it cannot work until you change something/);
   assert.doesNotMatch(result.stdout, /does not\s+install a service/);
   assert.match(result.stdout, /only when you say yes in\s+"cckit setup"/);
+});
+
+test('start names both client base URLs', async (t) => {
+  const config = await tempConfig(t);
+  const box = await sandbox(t);
+  await storeKey(box, config);
+  const result = await box.run(['start', '--port', '9123'], { config });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /Chat Completions base URL: http:\/\/127\.0\.0\.1:9123\/v1\n/);
+  assert.match(result.stdout, /Anthropic Messages base URL: http:\/\/127\.0\.0\.1:9123\n/);
 });
 
 test('keys add and remove point background-proxy users at autostart restart', async (t) => {

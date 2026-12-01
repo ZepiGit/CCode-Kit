@@ -229,11 +229,9 @@ export async function checkKey(key, { fetcher = fetch } = {}) {
   return { ok: true, modelCount: new Set(result.rows.filter(isFreeModel).map((row) => row.id)).size };
 }
 
-function authorized(header, expectedDigest) {
-  if (typeof header !== 'string') return false;
-  const match = /^Bearer +(.+)$/i.exec(header);
-  if (!match) return false;
-  const actual = createHash('sha256').update(match[1]).digest();
+function authorized(key, expectedDigest) {
+  if (typeof key !== 'string') return false;
+  const actual = createHash('sha256').update(key).digest();
   return actual.length === expectedDigest.length && timingSafeEqual(actual, expectedDigest);
 }
 
@@ -243,8 +241,16 @@ function sendJSON(res, status, body, headers = {}) {
   res.end(JSON.stringify(body));
 }
 
+function anthropicErrorType(status) {
+  return ({ 401: 'authentication_error', 403: 'permission_error', 404: 'not_found_error', 413: 'request_too_large', 429: 'rate_limit_error', 529: 'overloaded_error' })[status]
+    ?? (status >= 500 ? 'api_error' : 'invalid_request_error');
+}
+
 function sendError(res, status, { message, type = 'invalid_request_error', code = null, param = null }, headers) {
-  sendJSON(res, status, { error: { message, type, code, param } }, headers);
+  const body = res.anthropic
+    ? { type: 'error', error: { type: anthropicErrorType(status), message } }
+    : { error: { message, type, code, param } };
+  sendJSON(res, status, body, headers);
 }
 
 function methodNotAllowed(res, allow) {
@@ -337,16 +343,18 @@ async function sendUpstreamError(upstream, res) {
           : status >= 500
             ? 'api_error'
             : 'invalid_request_error';
-  const message =
-    code === 'invalid_api_key'
-      ? 'The upstream provider rejected the configured API key (upstream_invalid_api_key).'
-      : code === 'plan_required'
-        ? 'The upstream provider requires an authorized plan or API access for this model (plan_required).'
-        : code === 'model_unavailable'
-          ? 'This model is temporarily unavailable at CCode. Please use another model.'
-          : code
-            ? `Upstream provider denied the request (${code}).`
-            : `Upstream provider returned HTTP ${status}.`;
+  let message = `Upstream provider returned HTTP ${status}.`;
+  if (res.anthropic && status === 403) {
+    message = 'CCode refused the request. The model may be temporarily unavailable or not part of your plan.';
+  } else if (code === 'invalid_api_key') {
+    message = 'The upstream provider rejected the configured API key (upstream_invalid_api_key).';
+  } else if (code === 'plan_required') {
+    message = 'The upstream provider requires an authorized plan or API access for this model (plan_required).';
+  } else if (code === 'model_unavailable') {
+    message = 'This model is temporarily unavailable at CCode. Please use another model.';
+  } else if (code) {
+    message = `Upstream provider denied the request (${code}).`;
+  }
   sendError(
     res,
     status,
@@ -384,7 +392,7 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch,
   const pool = createKeyPool({ keys, request, now });
   const expectedDigest = createHash('sha256').update(proxyKey).digest();
 
-  async function handleChat(req, res) {
+  async function handleCompletion(req, res, path) {
     const declared = Number(req.headers['content-length']);
     if (Number.isFinite(declared) && declared > MAX_BODY) return payloadTooLarge(res);
     let raw;
@@ -416,11 +424,12 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch,
       if (models.size === 0) return noModels(res);
       const entry = models.get(body.model);
       if (!entry) return modelNotFound(res);
-      const upstream = await pool.complete(raw, { signal: controller.signal, allowedKeys: entry.keys });
+      const upstream = await pool.complete(raw, { signal: controller.signal, allowedKeys: entry.keys, path });
       if (upstream.ok) await pipeUpstream(upstream, res);
       else if (pool.isLocalError(upstream)) {
         const retryAfter = upstream.headers.get('retry-after');
-        sendJSON(res, upstream.status, await upstream.json(), retryAfter ? { 'retry-after': retryAfter } : {});
+        const { error } = await upstream.json();
+        sendError(res, upstream.status, error, retryAfter ? { 'retry-after': retryAfter } : {});
       } else await sendUpstreamError(upstream, res);
     } catch {
       if (res.headersSent || controller.signal.aborted) {
@@ -440,7 +449,9 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch,
     } catch {
       return sendError(res, 400, { message: 'Bad request', code: 'invalid_request' });
     }
-    if (!authorized(req.headers.authorization, expectedDigest)) {
+    res.anthropic = pathname.startsWith('/v1/messages');
+    const bearer = typeof req.headers.authorization === 'string' ? /^Bearer +(.+)$/i.exec(req.headers.authorization)?.[1] : undefined;
+    if (!authorized(bearer, expectedDigest) && !authorized(req.headers['x-api-key'], expectedDigest)) {
       return sendError(res, 401, { message: 'Invalid API key', type: 'authentication_error', code: 'invalid_api_key' });
     }
     if (pathname === '/v1/models') {
@@ -461,14 +472,15 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch,
       if (!entry) return modelNotFound(res);
       return sendJSON(res, 200, entry.row);
     }
-    if (pathname === '/v1/chat/completions') {
+    if (['/v1/chat/completions', '/v1/messages', '/v1/messages/count_tokens'].includes(pathname)) {
       if (req.method !== 'POST') return methodNotAllowed(res, 'POST');
-      return handleChat(req, res);
+      return handleCompletion(req, res, pathname.slice('/v1'.length));
     }
     return sendError(res, 404, { message: 'Not found', code: 'not_found' });
   }
 
   const server = http.createServer((req, res) => {
+    res.anthropic = req.url?.startsWith('/v1/messages');
     handle(req, res).catch(() => {
       if (res.headersSent || res.destroyed) {
         res.destroy();

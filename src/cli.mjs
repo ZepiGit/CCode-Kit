@@ -11,7 +11,7 @@ const PARTIAL_CATALOG_WARNING =
 
 const HELP = `CCode-Kit
 
-Local Chat Completions-compatible proxy for authorized CCode API keys.
+Local OpenAI Chat Completions and Anthropic Messages proxy for authorized CCode API keys.
 
 Usage:
   cckit <command>                Alias: ccode-kit <command>.
@@ -45,7 +45,8 @@ Usage:
 Install locally yourself with "npm link" or "npm install -g .". CCode-Kit installs a
 background service or edits a coding assistant's settings only when you say yes in
 "cckit setup" or run "cckit autostart enable" or "cckit harness add" yourself. Any other
-Chat Completions-compatible client works with the printed base URL and the local key.
+Chat Completions or Anthropic Messages client works with its printed base URL and the local key.
+The OpenAI Responses API is not offered.
 
 CCode-Kit refreshes the catalog at startup, on unknown models (at most once a minute), and
 in the background when the list is older than an hour or chats need a key whose catalog
@@ -161,7 +162,8 @@ async function start(port) {
 
   console.log('CCode-Kit proxy is running.');
   console.log(`Chat Completions base URL: http://127.0.0.1:${port}/v1`);
-  console.log(`Run "cckit connection --port ${port}" to print the base URL and local API key.`);
+  console.log(`Anthropic Messages base URL: http://127.0.0.1:${port}`);
+  console.log(`Run "cckit connection --port ${port}" to print the base URLs and local API key.`);
   console.log('The model catalog refreshes automatically; stored key changes need a restart.');
   if (server.failedKeyCount > 0) console.error(PARTIAL_CATALOG_WARNING);
   if (server.modelCount === 0) {
@@ -184,6 +186,7 @@ async function connection(port) {
   const state = await loadState();
   console.log(`Chat Completions base URL: http://127.0.0.1:${port}/v1`);
   console.log(`Local API key: ${state.proxyKey}`);
+  console.log(`Anthropic Messages base URL: http://127.0.0.1:${port}`);
 }
 
 async function keys(args) {

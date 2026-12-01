@@ -163,6 +163,7 @@ function waitFor(promise, signal) {
 export function createKeyPool({ keys, request, now = Date.now }) {
   const cooldowns = new Map();
   const checks = new Map();
+  const classifications = new Map();
   const localErrors = new WeakSet();
 
   const activeUntil = (key, at) => {
@@ -196,6 +197,19 @@ export function createKeyPool({ keys, request, now = Date.now }) {
     } finally {
       clearTimeout(timer);
     }
+  };
+
+  const classifyLimits = (key) => {
+    const cached = classifications.get(key);
+    if (cached && (cached.pending || now() - cached.at < 5000)) return cached.promise;
+    const entry = { pending: true };
+    entry.promise = readLimits(key).then((data) => {
+      entry.pending = false;
+      entry.at = now();
+      return data;
+    });
+    classifications.set(key, entry);
+    return entry.promise;
   };
 
   const recheck = (key, cooldown) => {
@@ -247,7 +261,7 @@ export function createKeyPool({ keys, request, now = Date.now }) {
   };
 
   async function complete(body, options = {}) {
-    const { signal, allowedKeys } = options;
+    const { signal, allowedKeys, path = '/chat/completions' } = options;
     const usable = allowedKeys ? keys.filter((key) => allowedKeys.has(key)) : keys;
 
     for (const key of usable) {
@@ -259,7 +273,7 @@ export function createKeyPool({ keys, request, now = Date.now }) {
         if (activeUntil(key, now())) continue;
       }
 
-      const response = await request('/chat/completions', key, {
+      const response = await request(path, key, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body,
@@ -270,12 +284,22 @@ export function createKeyPool({ keys, request, now = Date.now }) {
 
       const { raw, json } = await readBounded(response);
       const answer = terminal(response, raw);
-      if (!isQuotaError(response.status, json)) return answer;
+      if (path.startsWith('/messages') && response.status !== 429) return answer;
+      let limits;
+      if (!isQuotaError(response.status, json)) {
+        if (response.status !== 429 || ['rate_limit_exceeded', 'concurrency_limit_exceeded'].includes(json?.error?.code)) return answer;
+        limits = await waitFor(classifyLimits(key), signal);
+        const exhausted = Object.entries(limitWindows(limits)).some(([name, window]) => {
+          const remaining = parseRemaining(window?.remaining);
+          return LIMIT_KEYS.has(name) && remaining !== null && remaining <= 0;
+        });
+        if (!exhausted) return answer;
+      }
 
       const at = now();
       const header = headerReset(response.headers, at);
       let until = header.until;
-      if (!header.complete) until = Math.max(until, limitsReset(await readLimits(key, signal), at));
+      if (!header.complete) until = Math.max(until, limitsReset(limits ?? await readLimits(key, signal), at));
       if (!until) until = retryAfterReset(response, at);
       if (until > at) cool(key, until, at);
     }
