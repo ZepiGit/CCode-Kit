@@ -52,10 +52,14 @@ Chat Completions or Anthropic Messages client works with its printed base URL an
 The OpenAI Responses API is not offered.
 "cckit stop" and "cckit restart" act only on the background proxy; stop leaves autostart
 on. Stop a proxy started in a terminal with Ctrl-C in that terminal.
+Without --port, "cckit setup", "cckit connection", "cckit autostart enable" and
+"cckit harness add" use the port saved for the background proxy, or ${DEFAULT_PORT} when there
+is none.
 
 CCode-Kit refreshes the catalog at startup, on unknown models (at most once a minute), and
 in the background when the list is older than an hour or requests need a key whose catalog
-could not be checked. Keys CCode rejected are retried by the other triggers. Stored key changes take effect
+could not be checked. Keys CCode rejected are retried by the other triggers; a request
+skips a key CCode rejects with HTTP 401 and uses the next one. Stored key changes take effect
 after a restart ("cckit restart" for a proxy running in the background).
 "cckit start" exits with code 78 when it cannot work until you change something (no keys
 stored, every key rejected by CCode, or the port is in use) and with 1 on any other failure.
@@ -85,8 +89,9 @@ function fail(message, exitCode = 1) {
   throw new CliError(message, exitCode);
 }
 
+// The port given with --port, or undefined when the option is absent.
 function parsePort(args) {
-  let port = DEFAULT_PORT;
+  let port;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg !== '--port') fail(`Unknown option "${arg}". See cckit --help.`, 2);
@@ -98,6 +103,14 @@ function parsePort(args) {
     }
   }
   return port;
+}
+
+// Without --port a command follows the port saved for the background proxy, so a custom port
+// survives setup, updates and assistant entries.
+async function portOrSaved(port, service) {
+  if (port !== undefined) return port;
+  service ??= (await import('./autostart.mjs')).createAutostart();
+  return (await service.status()).port ?? DEFAULT_PORT;
 }
 
 async function readStdinSecret() {
@@ -158,7 +171,7 @@ async function start(port) {
 
   let server;
   try {
-    server = await startProxy({ keys, proxyKey: state.proxyKey, port });
+    server = await startProxy({ keys, proxyKey: state.proxyKey, port, log: (line) => console.error(line) });
   } catch (err) {
     const permanent = err.permanent === true || err.code === 'EADDRINUSE';
     fail(
@@ -263,21 +276,18 @@ async function models(args) {
 const utcMinute = (value) => new Date(value).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
 
 const credits = (value, used = false) => value > 0 && value < 0.01 ? '<0.01' : String((used ? Math.floor(value * 100) : Math.round(value * 100)) / 100);
-const statusFailure = ({ status, code }) => status >= 400
-  ? ['HTTP ' + status, code].filter(Boolean).join(', ')
-  : ({ timeout: 'request timed out', network_error: 'could not connect', invalid_response: 'unusable response', response_too_large: 'response too large' }[code] ?? 'unusable response');
 
 async function limits(args) {
   if (args.length) fail('Usage: cckit limits', 2);
   const { state } = await storedKeys();
-  const { keyStatus } = await import('./proxy.mjs');
+  const { describeFailure, keyStatus } = await import('./proxy.mjs');
   const entries = Object.entries(state.keys);
   const statuses = await Promise.all(entries.map(([, key]) => keyStatus(key)));
   let answered = 0;
   for (const [index, [label]] of entries.entries()) {
     console.log(label);
     const status = statuses[index];
-    for (const failure of status.failures ?? []) console.log('  ' + failure.path + ': ' + statusFailure(failure));
+    for (const failure of status.failures ?? []) console.log('  ' + failure.path + ': ' + describeFailure(failure));
     if (!status.ok) continue;
     answered++;
     const plan = [];
@@ -311,7 +321,7 @@ async function limits(args) {
 }
 
 async function setup(args) {
-  const port = parsePort(args);
+  const requested = parsePort(args);
   const { createPrompter } = await import('./prompt.mjs');
   const prompter = createPrompter();
   if (!prompter.interactive) {
@@ -329,13 +339,14 @@ async function setup(args) {
     import('./harnesses.mjs'),
   ]);
   try {
+    const autostart = createAutostart();
     process.exitCode = await runSetup({
-      port,
+      port: await portOrSaved(requested, autostart),
       prompter,
       out: (line) => console.log(line),
       state: { loadState, addKey, listKeys },
       proxy: { discoverModels: proxy.discoverModels, checkKey: proxy.checkKey },
-      autostart: createAutostart(),
+      autostart,
       harnesses: createHarnesses(),
     });
   } finally {
@@ -372,6 +383,7 @@ async function autostart(args) {
     const { state } = await storedKeys();
     const support = await service.support();
     if (!support.supported) fail(unavailable(support), 1);
+    port = await portOrSaved(port, service);
     const { prepareBackground } = await import('./setup.mjs');
     try {
       await prepareBackground({ autostart: service, port });
@@ -413,7 +425,7 @@ async function autostart(args) {
       fail(error.message);
     }
     await service.restart();
-    await requireBackground(service, port ?? DEFAULT_PORT, (await loadState()).proxyKey, 'A restart was requested');
+    await requireBackground(service, port, (await loadState()).proxyKey, 'A restart was requested');
     console.log('The background proxy was restarted and uses your current keys.');
     return;
   }
@@ -512,6 +524,7 @@ async function harness(args) {
     );
   }
   if (catalog.failedKeyCount > 0) console.error(PARTIAL_CATALOG_WARNING);
+  port = await portOrSaved(port);
 
   await forEachId('add', async (id) => {
     const { path, backup, changed } = await adapters.add(id, {
@@ -539,7 +552,7 @@ async function main(args) {
       console.log(HELP);
       return;
     case 'start':
-      await start(parsePort(rest));
+      await start(parsePort(rest) ?? DEFAULT_PORT);
       return;
     case 'stop':
     case 'restart':
@@ -547,7 +560,7 @@ async function main(args) {
       await autostart([command]);
       return;
     case 'connection':
-      await connection(parsePort(rest));
+      await connection(await portOrSaved(parsePort(rest)));
       return;
     case 'keys':
       await keys(rest);

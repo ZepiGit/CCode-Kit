@@ -739,6 +739,47 @@ test('text inside a Continue block scalar is not read as YAML syntax', async (t)
   assert.equal(await readFile(file, 'utf8'), original);
 });
 
+test('a block scalar that ends in "#" lines keeps them: the kit entry goes after the text', async (t) => {
+  const home = await tempHome(t);
+  const kit = harnesses(home);
+  const cases = [
+    [
+      'continue',
+      'name: c\nversion: 1.0.0\nschema: v1\nmodels:\n  - name: mine\n    provider: openai\n' +
+        '    chatOptions:\n      baseSystemMessage: |\n        Be brief.\n        # Rules\n        #no-emoji\n',
+    ],
+    ['omp', 'providers:\n  mine:\n    baseUrl: http://localhost:1/v1\n    note: |\n      first line\n      # last line\n'],
+  ];
+  for (const [id, text] of cases) {
+    for (const tail of ['', '\n# before the next key\ncontext:\n  - provider: code\n']) {
+      const original = text + tail;
+      await put(FILES[id](home), original);
+      await kit.add(id, input());
+      const edited = await readFile(FILES[id](home), 'utf8');
+      const [before] = edited.split(/^ *# >>> ccode-kit/m);
+      assert.equal(before, text, `${id}: the user's text block is whole before the kit's entry`);
+      await kit.remove(id);
+      assert.equal(await readFile(FILES[id](home), 'utf8'), original);
+    }
+  }
+});
+
+test('OMP and pi in one PI_CODING_AGENT_DIR folder: only the assistant whose own file is there is detected', async (t) => {
+  const home = await tempHome(t);
+  const shared = path.join(home, 'agent');
+  await mkdir(shared, { recursive: true });
+  const detected = async () =>
+    Object.fromEntries((await harnesses(home, { PI_CODING_AGENT_DIR: shared }).list()).filter((h) => ['omp', 'pi'].includes(h.id)).map((h) => [h.id, h.detected]));
+
+  assert.deepEqual(await detected(), { omp: false, pi: false }, 'the folder alone does not say whose it is');
+  await put(path.join(shared, 'models.yml'), 'providers: {}\n');
+  assert.deepEqual(await detected(), { omp: true, pi: false });
+  await rm(path.join(shared, 'models.yml'));
+  await put(path.join(shared, 'models.json'), '{ "providers": {} }\n');
+  assert.deepEqual(await detected(), { omp: false, pi: true });
+  assert.deepEqual(Object.keys((await harnesses(home, { PI_CODING_AGENT_DIR: shared }).list())[0]).sort(), ['configured', 'detected', 'id', 'label', 'path']);
+});
+
 test('remove keeps comments and user-made objects around the OpenCode entry', async (t) => {
   const home = await tempHome(t);
   const kit = harnesses(home);

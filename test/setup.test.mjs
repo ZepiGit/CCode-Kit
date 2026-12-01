@@ -216,12 +216,36 @@ test('a key CCode rejects is not stored, takes no label, and is never printed', 
   assert.deepEqual(labels(prompter.asked[1]), ['Add another key', 'Continue']);
 });
 
+test('an empty entry or a key with an invisible character goes back to the menu without asking CCode', async () => {
+  const { code, state, output, proxy } = await run({
+    script: [
+      { secret: '' },
+      { select: 'Add another key' },
+      { secret: `${SECRETS.a}\u200b` },
+      { select: 'Add another key' },
+      { secret: SECRETS.b },
+      { select: 'Continue' },
+      { select: NO },
+    ],
+    proxy: fakeProxy({ checks: [OK] }),
+  });
+
+  assert.equal(code, 0);
+  assert.deepEqual(state.keys, { 'key-1': SECRETS.b });
+  assert.deepEqual(proxy.calls.check, [SECRETS.b]);
+  assert.match(output, /^API key is empty\. Nothing was stored\.$/m);
+  assert.match(output, /^API key must not contain whitespace, control characters or non-ASCII characters\. Nothing was stored\.$/m);
+});
+
 test('a key that could not be checked is stored with a warning', async () => {
   const cases = [
     [{ ok: false, code: 'network_error' }, /could not connect/],
-    [{ ok: false, code: 'timeout' }, /no answer in time/],
+    [{ ok: false, code: 'timeout' }, /request timed out/],
     [{ ok: false, status: 503, code: 'server_error' }, /HTTP 503, server_error/],
-    [{ ok: false, code: 'invalid_catalog' }, /invalid_catalog/],
+    [{ ok: false, code: 'invalid_catalog' }, /unusable response/],
+    // The proxy treats these two as temporary too, so they are no rejection.
+    [{ ok: false, status: 429, code: 'rate_limit_exceeded' }, /HTTP 429, rate_limit_exceeded/],
+    [{ ok: false, status: 408 }, /HTTP 408/],
   ];
   for (const [check, reason] of cases) {
     const { code, state, output } = await run({

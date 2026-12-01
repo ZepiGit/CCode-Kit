@@ -78,21 +78,59 @@ test('generic rate limit is terminal even with quota headers', async () => {
   assert.equal((await pool.complete('{}')).status, 429);
 });
 
-test('401 and 5xx are terminal even with an explicit quota code', async () => {
+test('5xx is terminal even with an explicit quota code', async () => {
   const clock = makeClock();
-  const responses = [
-    quota({}, { status: 401, code: 'usage_limit_reached' }),
-    quota({}, { status: 502, code: 'usage_limit_reached' }),
-  ];
-  let index = 0;
   const { request } = harness({
-    [KEY_A]: () => responses[index++],
+    [KEY_A]: () => quota({}, { status: 502, code: 'usage_limit_reached' }),
     [KEY_B]: () => json({ served: KEY_B }),
   });
   const pool = createKeyPool({ keys: [KEY_A, KEY_B], request, now: clock.now });
 
-  assert.equal((await pool.complete('{}')).status, 401);
   assert.equal((await pool.complete('{}')).status, 502);
+});
+
+for (const path of ['/chat/completions', '/messages']) {
+  test(path + ': a key CCode rejects with 401 is skipped, reported and never put on cooldown', async () => {
+    const clock = makeClock();
+    const rejected = [];
+    const invalid = { error: { code: 'invalid_api_key', message: 'Invalid API key.' } };
+    const { request, calls } = harness({
+      [KEY_A]: () => json(invalid, 401),
+      [KEY_B]: () => json({ served: KEY_B }),
+    });
+    const pool = createKeyPool({ keys: [KEY_A, KEY_B], request, now: clock.now, onRejected: (key) => rejected.push(key) });
+
+    assert.equal(await served(await pool.complete('{}', { path })), KEY_B);
+    assert.equal(await served(await pool.complete('{}', { path })), KEY_B);
+    assert.deepEqual(rejected, [KEY_A, KEY_A]);
+    assert.deepEqual(calls.map(({ key }) => key), [KEY_A, KEY_B, KEY_A, KEY_B], 'no limits lookup and no cooldown for a rejection');
+  });
+}
+
+test('when every key is rejected the 401 answer is returned with its parsed body', async () => {
+  const invalid = { error: { code: 'invalid_api_key', message: 'Invalid API key.' } };
+  const { request } = harness({ [KEY_A]: () => json(invalid, 401), [KEY_B]: () => json(invalid, 401) });
+  const pool = createKeyPool({ keys: [KEY_A, KEY_B], request });
+
+  const answer = await pool.complete('{}');
+  assert.equal(answer.status, 401);
+  assert.equal(pool.isLocalError(answer), false);
+  assert.deepEqual(pool.errorOf(answer), invalid);
+  assert.deepEqual(await answer.json(), invalid);
+});
+
+test('a rejected key next to an exhausted key yields the local 429 the client can wait for', async () => {
+  const clock = makeClock();
+  const { request } = harness({
+    [KEY_A]: () => json({ error: { code: 'invalid_api_key' } }, 401),
+    [KEY_B]: () => quota({ 'x-ccode-limit-5h-remaining': '0', 'x-ccode-limit-5h-reset': seconds(START + 60_000) }),
+  });
+  const pool = createKeyPool({ keys: [KEY_A, KEY_B], request, now: clock.now });
+
+  const answer = await pool.complete('{}');
+  assert.equal(answer.status, 429);
+  assert.equal(pool.isLocalError(answer), true);
+  assert.equal(answer.headers.get('retry-after'), '60');
 });
 
 test('403 honors only usage_limit_reached', async () => {

@@ -1,5 +1,7 @@
 import net from 'node:net';
 import { createStyle } from './prompt.mjs';
+import { describeFailure, isRejection } from './proxy.mjs';
+import { validateSecret } from './state.mjs';
 
 const DEFAULT_PORT = 8467;
 const READY_TIMEOUT_MS = 20_000;
@@ -16,13 +18,6 @@ async function attempt(fn) {
   } catch (error) {
     return { error };
   }
-}
-
-function describe({ status, code }) {
-  if (status !== undefined) return `HTTP ${status}${code ? `, ${code}` : ''}`;
-  if (code === 'timeout') return 'no answer in time';
-  if (code === 'network_error') return 'could not connect';
-  return code ?? 'no answer';
 }
 
 function freeLabel(keys) {
@@ -112,7 +107,14 @@ export async function prepareBackground({ autostart, port, status, checkPort = p
 }
 
 async function enterKey({ prompter, out, state, proxy }) {
-  const key = await prompter.secret('CCode API key (input is hidden): ');
+  const entered = await prompter.secret('CCode API key (input is hidden): ');
+  let key;
+  try {
+    key = validateSecret(entered);
+  } catch (error) {
+    out(`${error.message} Nothing was stored.`);
+    return;
+  }
   const stored = (await state.loadState()).keys;
 
   const existing = Object.keys(stored).find((label) => stored[label] === key);
@@ -122,15 +124,15 @@ async function enterKey({ prompter, out, state, proxy }) {
   }
 
   const check = await proxy.checkKey(key);
-  if (!check.ok && check.status !== undefined && check.status < 500) {
-    out(`CCode rejected this key (${describe(check)}). It was not stored.`);
+  if (!check.ok && isRejection(check)) {
+    out(`CCode rejected this key (${describeFailure(check)}). It was not stored.`);
     return;
   }
 
   const label = freeLabel(stored);
   await state.addKey(label, key);
   if (check.ok) out(`Key saved as "${label}". ${plural(check.modelCount, 'free model')} available.`);
-  else out(`Key saved as "${label}". Warning: it could not be checked (${describe(check)}).`);
+  else out(`Key saved as "${label}". Warning: it could not be checked (${describeFailure(check)}).`);
 }
 
 async function collectKeys(context) {

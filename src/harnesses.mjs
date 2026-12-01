@@ -241,7 +241,7 @@ export function createHarnesses(overrides = {}) {
 
   return {
     async list() {
-      return Promise.all(
+      const entries = await Promise.all(
         ADAPTERS.map(async (adapter) => {
           const file = await adapter.locate(ctx);
           const [detected, text] = await Promise.all([adapter.detect(ctx, file), readText(file).catch(() => null)]);
@@ -253,8 +253,14 @@ export function createHarnesses(overrides = {}) {
               // A file the kit cannot read holds no entry of its own.
             }
           }
-          return { id: adapter.id, label: adapter.label, detected, configured, path: file };
+          return { id: adapter.id, label: adapter.label, detected, configured, path: file, present: text !== null };
         }),
+      );
+      // OMP and pi both follow PI_CODING_AGENT_DIR. When two assistants resolve to one folder, the folder alone
+      // does not say whose it is: only the one whose own file is there counts as detected.
+      const folders = entries.map((entry) => path.dirname(entry.path));
+      return entries.map(({ present, ...entry }, index) =>
+        folders.indexOf(folders[index]) === folders.lastIndexOf(folders[index]) ? entry : { ...entry, detected: entry.detected && present },
       );
     },
 

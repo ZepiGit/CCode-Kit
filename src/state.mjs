@@ -13,7 +13,7 @@ export function stateDir() {
   return path.join(base, 'ccode-kit');
 }
 
-export function stateFile() {
+function stateFile() {
   return path.join(stateDir(), FILE);
 }
 
@@ -153,13 +153,20 @@ export function validateLabel(label) {
   return name;
 }
 
-export async function addKey(label, secret) {
-  const name = validateLabel(label);
+// Printable ASCII only: nothing else can travel in an HTTP header, and an invisible character copied
+// along from a web page would otherwise look like a network failure.
+export function validateSecret(secret) {
   const value = secret?.trim();
   if (!value) throw new Error('API key is empty.');
-  if (/[\s\u0000-\u001f\u007f]/.test(value)) {
-    throw new Error('API key must not contain whitespace or control characters.');
+  if (!/^[\x21-\x7e]+$/.test(value)) {
+    throw new Error('API key must not contain whitespace, control characters or non-ASCII characters.');
   }
+  return value;
+}
+
+export async function addKey(label, secret) {
+  const name = validateLabel(label);
+  const value = validateSecret(secret);
 
   await updateState((state) => {
     if (Object.hasOwn(state.keys, name)) {

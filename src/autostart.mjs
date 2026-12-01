@@ -19,6 +19,8 @@ const START_POLLS = 12;
 const NO_RESTART_EXIT = 78;
 // Every other failure (network down, timeout, 5xx) is retried without limit, so a machine that boots offline recovers once the network is back.
 const RETRY_DELAY_SEC = 30;
+// Nothing rotates the log files on macOS and Windows, so a log larger than this is started over before the proxy runs.
+const MAX_LOG_BYTES = 1024 * 1024;
 
 const LAUNCHD_EXIT_TIMEOUT_SEC = 10;
 const LAUNCHD_UNLOAD_POLLS = 80;
@@ -70,10 +72,6 @@ async function must(pending, label, hint) {
   const result = await pending;
   if (result.code !== 0) throw commandError(label, result, hint);
   return result;
-}
-
-function notEnabled() {
-  return new Error('There is no background proxy because autostart is off. Turn it on with: cckit autostart enable. A proxy started with cckit start in a terminal is stopped with Ctrl-C there.');
 }
 
 function checkPort(port) {
@@ -175,14 +173,23 @@ function unitText({ nodePath, cliPath, port, configHome }) {
 function linuxBackend(ctx) {
   const { fs, home, p, run } = ctx;
   const configHome = bakedConfigHome(ctx);
-  const unitPath = p.join(configHome ?? p.join(home, '.config'), 'systemd', 'user', UNIT_NAME);
   const systemctl = (...args) => run('systemctl', ['--user', ...args]);
   const labelOf = (...args) => `systemctl --user ${args.join(' ')}`;
+
+  // systemd looks for user units below its own XDG_CONFIG_HOME; one that is set only in this shell does not move them.
+  // show-environment prints a value with special characters as $'...' with backslash escapes.
+  let located;
+  const unitPath = () =>
+    (located ??= systemctl('show-environment').then((shown) => {
+      const value = shown.code === 0 ? /^XDG_CONFIG_HOME=(.+)$/m.exec(shown.stdout)?.[1] : undefined;
+      const base = value?.startsWith("$'") ? value.slice(2, -1).replace(/\\(.)/g, '$1') : value;
+      return p.join(base ?? p.join(home, '.config'), 'systemd', 'user', UNIT_NAME);
+    }));
 
   async function status() {
     const enabled = await systemctl('is-enabled', UNIT_NAME);
     const active = await systemctl('is-active', UNIT_NAME);
-    const definition = await readIfPresent(fs, unitPath, 'utf8');
+    const definition = await readIfPresent(fs, await unitPath(), 'utf8');
     return withPort(
       { enabled: enabled.code === 0 && /^enabled/.test(enabled.stdout.trim()), running: active.code === 0 },
       portFrom(definition, /^ExecStart=.* start --port (\d+)$/m),
@@ -205,29 +212,29 @@ function linuxBackend(ctx) {
     async enable({ port } = {}) {
       checkPort(port);
       const unit = unitText({ nodePath: ctx.nodePath, cliPath: ctx.cliPath, port, configHome });
-      await fs.mkdir(p.dirname(unitPath), { recursive: true });
-      await fs.writeFile(unitPath, unit, 'utf8');
+      const file = await unitPath();
+      await fs.mkdir(p.dirname(file), { recursive: true });
+      await fs.writeFile(file, unit, 'utf8');
       await must(systemctl('daemon-reload'), labelOf('daemon-reload'));
       await must(systemctl('enable', UNIT_NAME), labelOf('enable', UNIT_NAME));
       await must(systemctl('restart', UNIT_NAME), labelOf('restart', UNIT_NAME));
     },
 
     async disable() {
-      const installed = await exists(fs, unitPath);
+      const file = await unitPath();
+      const installed = await exists(fs, file);
       const stopped = await systemctl('disable', '--now', UNIT_NAME);
       if (stopped.code !== 0 && installed) throw commandError(labelOf('disable', '--now', UNIT_NAME), stopped);
-      await fs.rm(unitPath, { force: true });
+      await fs.rm(file, { force: true });
       if (installed) await must(systemctl('daemon-reload'), labelOf('daemon-reload'));
     },
 
+    // stop and restart expect a registered background proxy; the CLI checks that before it calls them.
     async stop() {
-      const current = await status();
-      if (!current.enabled && !current.running) throw notEnabled();
       await must(systemctl('stop', UNIT_NAME), labelOf('stop', UNIT_NAME));
     },
 
     async restart() {
-      if (!(await status()).enabled) throw notEnabled();
       await must(systemctl('restart', UNIT_NAME), labelOf('restart', UNIT_NAME));
     },
 
@@ -238,10 +245,14 @@ function linuxBackend(ctx) {
 // ---------------------------------------------------------------------------
 // macOS: LaunchAgent
 
-// launchd cannot leave an exit status out of its restarts, so a wrapper turns NO_RESTART_EXIT into a clean exit. The program and its
-// arguments are positional parameters, which keeps every path out of the script text. "sh" stays the job's main process; when launchd
-// stops the job it signals "sh" and then kills what is left of the job's process group (AbandonProcessGroup is off by default).
-const LAUNCHD_WRAPPER = `"$0" "$@"; rc=$?; [ "$rc" -eq ${NO_RESTART_EXIT} ] && exit 0; exit "$rc"`;
+// launchd cannot leave an exit status out of its restarts, so a wrapper turns NO_RESTART_EXIT into a clean exit; it also starts a log
+// over that grew past MAX_LOG_BYTES. The log path ("$0"), the program and its arguments ("$@") are positional parameters, which keeps
+// every path out of the script text. "sh" stays the job's main process; when launchd stops the job it signals "sh" and then kills
+// what is left of the job's process group (AbandonProcessGroup is off by default).
+const LAUNCHD_WRAPPER =
+  // Unquoted on purpose: wc pads its count with spaces on macOS, and a log that is not there yet counts as 0.
+  `size=$(wc -c 2>/dev/null <"$0"); [ \${size:-0} -gt ${MAX_LOG_BYTES} ] && : >"$0"; ` +
+  `"$@"; rc=$?; [ "$rc" -eq ${NO_RESTART_EXIT} ] && exit 0; exit "$rc"`;
 
 function plistText({ nodePath, cliPath, port, logFile, configHome }) {
   assertPlain({ 'Node.js path': nodePath, 'CLI path': cliPath, 'log path': logFile, ...(configHome && { 'XDG_CONFIG_HOME value': configHome }) });
@@ -258,7 +269,7 @@ function plistText({ nodePath, cliPath, port, logFile, configHome }) {
     string(AGENT_LABEL, '  '),
     '  <key>ProgramArguments</key>',
     '  <array>',
-    ...['/bin/sh', '-c', LAUNCHD_WRAPPER, nodePath, cliPath, 'start', '--port', String(port)].map((arg) => string(arg, '    ')),
+    ...['/bin/sh', '-c', LAUNCHD_WRAPPER, logFile, nodePath, cliPath, 'start', '--port', String(port)].map((arg) => string(arg, '    ')),
     '  </array>',
     '  <key>RunAtLoad</key>',
     '  <true/>',
@@ -356,12 +367,10 @@ function darwinBackend(ctx) {
     },
 
     async stop() {
-      if (!(await exists(fs, plistPath))) throw notEnabled();
       if (await loaded()) await unload();
     },
 
     async restart() {
-      if (!(await exists(fs, plistPath))) throw notEnabled();
       if (await loaded()) {
         await must(launchctl('kickstart', '-k', target), `launchctl kickstart -k ${target}`);
       } else {
@@ -420,12 +429,22 @@ function launcherText({ nodePath, cliPath, port, logFile, configHome }) {
     `var COMMAND = ${asciiJsString(command)};`,
     `var NO_RESTART_EXIT = ${NO_RESTART_EXIT};`,
     `var DELAY_MS = ${RETRY_DELAY_SEC * 1000};`,
+    `var LOG = ${asciiJsString(logFile)};`,
+    `var MAX_LOG_BYTES = ${MAX_LOG_BYTES};`,
     '',
     "var shell = new ActiveXObject('WScript.Shell');",
-    'var code = shell.Run(COMMAND, 0, true);',
+    "var files = new ActiveXObject('Scripting.FileSystemObject');",
+    '// Nothing rotates the log, so a large one is started over before the proxy runs.',
+    'function runProxy() {',
+    '  try {',
+    '    if (files.FileExists(LOG) && files.GetFile(LOG).Size > MAX_LOG_BYTES) files.DeleteFile(LOG);',
+    '  } catch (e) {}',
+    '  return shell.Run(COMMAND, 0, true);',
+    '}',
+    'var code = runProxy();',
     'while (code !== 0 && code !== NO_RESTART_EXIT) {',
     '  WScript.Sleep(DELAY_MS);',
-    '  code = shell.Run(COMMAND, 0, true);',
+    '  code = runProxy();',
     '}',
     'WScript.Quit(0);',
     '',
@@ -595,13 +614,10 @@ function windowsBackend(ctx) {
     },
 
     async stop() {
-      const current = await status();
-      if (!current.enabled && !current.running) throw notEnabled();
       await endTask();
     },
 
     async restart() {
-      if (!(await status()).enabled) throw notEnabled();
       await endTask();
       await startTask();
     },

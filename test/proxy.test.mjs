@@ -799,11 +799,11 @@ test('a failed refresh changes nothing and is still throttled', async (t) => {
   assert.equal(proxy.models.length, 4);
 });
 
-test('refresh preserves failed keys, updates metadata and allows a startup-failed key to join', async (t) => {
+test('refresh preserves unreachable keys, updates metadata and allows a startup-failed key to join', async (t) => {
   const initial = { 'key-one': { body: { data: [FREE[0]] } } };
   const proxy = await refreshingProxy(t, initial);
   const added = row('second-key-free');
-  proxy.update({ 'key-two': { body: { data: [added] } } });
+  proxy.update({ 'key-one': { status: 503, body: { error: { code: 'server_error' } } }, 'key-two': { body: { data: [added] } } });
   proxy.advance(60_001);
   assert.equal((await proxy.chat(added.id)).status, 200);
   assert.equal((await proxy.chat(FREE[0].id)).status, 200);
@@ -816,6 +816,83 @@ test('refresh preserves failed keys, updates metadata and allows a startup-faile
   proxy.advance(60_001);
   assert.equal((await proxy.chat('missing-free')).status, 404);
   assert.deepEqual((await (await proxy.list()).json()).data, [updated]);
+});
+
+test('a key CCode rejects at refresh loses its catalog, so its models leave and shared models use the other key', async (t) => {
+  const proxy = await refreshingProxy(t);
+  // key-one is no longer accepted: the makeFetch default for a missing catalog is HTTP 401.
+  proxy.update({ 'key-two': CATALOGS['key-two'] });
+  proxy.advance(60_001);
+  assert.equal((await proxy.chat('missing-free')).status, 404);
+  assert.deepEqual((await (await proxy.list()).json()).data, FREE.slice(0, 3));
+  assert.equal((await proxy.chat(FREE[0].id)).status, 200);
+  assert.equal((await proxy.chat(FREE[5].id)).status, 404, 'only the rejected key offered this model');
+  assert.deepEqual(proxy.chats.map(({ key }) => key), ['key-two']);
+});
+
+test('a key that expires while the proxy runs is skipped at once and leaves the catalog after the next refresh', async (t) => {
+  let at = 0;
+  let expired = false;
+  const chats = [];
+  const lines = [];
+  const fetcher = async (url, init) => {
+    const key = init.headers.authorization.slice('Bearer '.length);
+    const { pathname } = new URL(url);
+    if (pathname !== '/v1/models') chats.push(key);
+    if (key === 'key-one' && expired) return Response.json({ error: { code: 'invalid_api_key', message: 'Key key-one expired.' } }, { status: 401 });
+    if (pathname === '/v1/models') return Response.json(CATALOGS[key].body);
+    return Response.json({ served: key });
+  };
+  const server = await startProxy({ keys: KEYS, proxyKey: PROXY_KEY, port: 0, fetcher, now: () => at, log: (line) => lines.push(line) });
+  t.after(() => {
+    server.closeAllConnections?.();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const chat = (model) => fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: auth, body: chatBody(model) });
+
+  assert.deepEqual(await (await chat(FREE[0].id)).json(), { served: 'key-one' });
+  expired = true;
+  at += 60_001;
+  assert.deepEqual(await (await chat(FREE[0].id)).json(), { served: 'key-two' }, 'the working key answers the same request');
+  // The rejection started a refresh in the background; once it is done the dead key is out of the catalog.
+  for (let i = 0; i < 50 && (await (await fetch(`${base}/v1/models`, { headers: auth })).json()).data.length !== 3; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.deepEqual((await (await fetch(`${base}/v1/models`, { headers: auth })).json()).data, FREE.slice(0, 3));
+  assert.deepEqual(await (await chat(FREE[1].id)).json(), { served: 'key-two' });
+  assert.deepEqual(chats, ['key-one', 'key-one', 'key-two', 'key-two'], 'after the refresh the dead key is not asked again');
+  assert.deepEqual(lines, [], 'a request the other key served is not a failure');
+});
+
+test('failed requests leave one log line each, without stored keys, control characters or the local key', async (t) => {
+  const lines = [];
+  let mode = 'refused';
+  const chat = () => {
+    if (mode === 'offline') throw Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('getaddrinfo'), { code: 'ENOTFOUND' }) });
+    if (mode === 'header') throw new TypeError('Headers.append: "Bearer key-one" is an invalid header value.');
+    return Response.json(
+      { error: { code: 'context_length_exceeded', type: 'invalid_request_error', message: 'Too long for key-one.\nUse key-two instead.' } },
+      { status: 400 },
+    );
+  };
+  const { base } = await launch(t, CATALOGS, chat, { log: (line) => lines.push(line), now: () => Date.UTC(2026, 11, 1) });
+  const send = () => fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: auth, body: chatBody(FREE[0].id) });
+
+  assert.equal((await send()).status, 400);
+  mode = 'offline';
+  assert.equal((await send()).status, 502);
+  mode = 'header';
+  assert.equal((await send()).status, 502);
+  // Mistakes of the client itself are not failures of the proxy or of CCode.
+  assert.equal((await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: auth, body: chatBody('missing-free') })).status, 404);
+  assert.equal((await fetch(`${base}/v1/models`)).status, 401);
+
+  assert.deepEqual(lines, [
+    '2026-12-01T00:00:00.000Z /chat/completions: CCode answered HTTP 400 (context_length_exceeded | invalid_request_error | Too long for [key]. Use [key] instead.)',
+    '2026-12-01T00:00:00.000Z /chat/completions: request to CCode failed (TypeError ENOTFOUND)',
+    '2026-12-01T00:00:00.000Z /chat/completions: request to CCode failed (TypeError)',
+  ]);
 });
 
 test('stale list and detail requests answer immediately and share a background refresh', async (t) => {
@@ -1109,7 +1186,8 @@ test('Messages upstream refusals are sanitized into Anthropic status types', asy
     assertAnthropic(body, type);
     assert.ok(!JSON.stringify(body).includes('secret provider prose'));
     if (status === 403) assert.match(body.error.message, /CCode refused.*temporarily unavailable.*plan/);
-    assert.equal(calls.chat.length, 1);
+    // A rejected key (401) hands the request to the next key; every other refusal is final.
+    assert.equal(calls.chat.length, status === 401 ? 2 : 1);
   }
 });
 

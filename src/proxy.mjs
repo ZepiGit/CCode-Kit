@@ -2,12 +2,11 @@ import http from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { createKeyPool, limitWindows } from './key-pool.mjs';
+import { createKeyPool, limitWindows, readBounded } from './key-pool.mjs';
 
 const BASE = 'https://api.ccode.si/v1';
 const MAX_BODY = 16 * 1024 * 1024;
 const CATALOG_LIMIT = 1024 * 1024;
-const ERROR_BODY_LIMIT = 64 * 1024;
 const DISCOVERY_TIMEOUT_MS = 15_000;
 const KNOWN_CODES = new Set([
   'reasoning_not_supported',
@@ -53,38 +52,6 @@ function makeRequest(fetcher) {
     });
 }
 
-async function readCapped(response, limit) {
-  if (!response.body) return '';
-  const reader = response.body.getReader();
-  const chunks = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > limit) {
-        await reader.cancel().catch(() => {});
-        return null;
-      }
-      chunks.push(value);
-    }
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {}
-  }
-  return Buffer.concat(chunks).toString('utf8');
-}
-
-function codeOf(text) {
-  try {
-    return sanitizeCode(JSON.parse(text)?.error?.code);
-  } catch {
-    return null;
-  }
-}
-
 async function fetchJSON(path, key, request) {
   const controller = new AbortController();
   let timedOut = false;
@@ -98,15 +65,10 @@ async function fetchJSON(path, key, request) {
       signal: controller.signal,
       headers: { accept: 'application/json' },
     });
-    const text = await readCapped(response, CATALOG_LIMIT);
-    if (text === null) return { failure: { status: response.status, code: 'response_too_large' } };
-    if (!response.ok) return { failure: { status: response.status, code: codeOf(text) } };
-    let body;
-    try {
-      body = JSON.parse(text);
-    } catch {
-      return { failure: { status: response.status, code: path === '/models' ? 'invalid_catalog' : 'invalid_response' } };
-    }
+    const { json: body, truncated, failed } = await readBounded(response, CATALOG_LIMIT);
+    if (failed) throw new Error('the answer broke off');
+    if (truncated) return { failure: { status: response.status, code: 'response_too_large' } };
+    if (!response.ok) return { failure: { status: response.status, code: sanitizeCode(body?.error?.code) } };
     if (typeof body !== 'object' || body === null || Array.isArray(body)) {
       return { failure: { status: response.status, code: path === '/models' ? 'invalid_catalog' : 'invalid_response' } };
     }
@@ -170,8 +132,15 @@ function isFreeModel(row) {
 
 // A 4xx answer (other than the timeout and rate-limit statuses) means CCode refused the key,
 // which waiting does not change.
-function isRejection({ status }) {
+export function isRejection({ status }) {
   return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
+// A failure of fetchJSON, checkKey or keyStatus in words for the user.
+export function describeFailure({ status, code }) {
+  if (status >= 400) return ['HTTP ' + status, code].filter(Boolean).join(', ');
+  return { timeout: 'request timed out', network_error: 'could not connect', response_too_large: 'response too large' }[code]
+    ?? 'unusable response';
 }
 
 async function snapshotModels(keys, request, previous = new Map(), rejected = new Set()) {
@@ -181,8 +150,11 @@ async function snapshotModels(keys, request, previous = new Map(), rejected = ne
   let succeeded = 0;
   for (const [index, result] of results.entries()) {
     if (result.failure) {
-      if (isRejection(result.failure)) rejected.add(keys[index]);
-      else rejected.delete(keys[index]);
+      if (isRejection(result.failure)) {
+        // A rejected key must not keep serving the models of its old catalog; a key that only could not be reached keeps it.
+        rejected.add(keys[index]);
+        catalogs.delete(keys[index]);
+      } else rejected.delete(keys[index]);
       const { status, code } = result.failure;
       failures.add(`${status ? `HTTP ${status}` : 'request failed'}${code ? ` (${code})` : ''}`);
       continue;
@@ -318,18 +290,11 @@ async function pipeUpstream(upstream, res) {
   await pipeline(Readable.fromWeb(upstream.body), res);
 }
 
-async function sendUpstreamError(upstream, res) {
+// `parsed` is the error body the key pool already read.
+function sendUpstreamError(upstream, res, parsed) {
   const status = upstream.status >= 400 && upstream.status <= 599 ? upstream.status : 502;
-  let code = null;
-  try {
-    const text = await readCapped(upstream, ERROR_BODY_LIMIT);
-    code = text === null ? null : codeOf(text);
-  } catch {}
-  if (upstream.body) {
-    try {
-      await upstream.body.cancel();
-    } catch {}
-  }
+  const code = sanitizeCode(parsed?.error?.code);
+  void upstream.body?.cancel().catch(() => {});
   const headers = {};
   const retryAfter = upstream.headers.get('retry-after');
   if (retryAfter && /^\d{1,6}$/.test(retryAfter)) headers['retry-after'] = retryAfter;
@@ -363,7 +328,8 @@ async function sendUpstreamError(upstream, res) {
   );
 }
 
-export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch, now = Date.now } = {}) {
+// `log` receives one line for every request that failed at CCode or inside the proxy.
+export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch, now = Date.now, log = () => {} } = {}) {
   if (!Array.isArray(keys) || keys.length === 0 || keys.some((key) => typeof key !== 'string' || key === '')) {
     throw new TypeError('keys must be a non-empty array of non-empty strings');
   }
@@ -389,8 +355,16 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch,
   const refreshStale = () => {
     if (now() - lastSuccess > 3600_000 && now() - lastAttempt > 60_000) void refresh();
   };
-  const pool = createKeyPool({ keys, request, now });
+  // The refresh takes a rejected key out of the catalog, so later requests go straight to the keys that work.
+  const pool = createKeyPool({ keys, request, now, onRejected: () => {
+    if (now() - lastAttempt > 60_000) void refresh();
+  } });
   const expectedDigest = createHash('sha256').update(proxyKey).digest();
+  // Stored keys and control characters never reach the log, whatever an error text holds.
+  const report = (text) => log(
+    keys.reduce((line, key) => line.replaceAll(key, '[key]'), `${new Date(now()).toISOString()} ${text}`)
+      .replace(/[\u0000-\u001f\u007f]+/g, ' '),
+  );
 
   async function handleCompletion(req, res, path) {
     const declared = Number(req.headers['content-length']);
@@ -429,10 +403,22 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch,
       else if (pool.isLocalError(upstream)) {
         const retryAfter = upstream.headers.get('retry-after');
         const { error } = await upstream.json();
+        report(`${path}: ${error.message}`);
         sendError(res, upstream.status, error, retryAfter ? { 'retry-after': retryAfter } : {});
-      } else await sendUpstreamError(upstream, res);
-    } catch {
-      if (res.headersSent || controller.signal.aborted) {
+      } else {
+        const parsed = pool.errorOf(upstream);
+        const said = ['code', 'type', 'message'].map((field) => parsed?.error?.[field]).filter((part) => typeof part === 'string').join(' | ');
+        report(`${path}: CCode answered HTTP ${upstream.status}${said ? ` (${said.slice(0, 400)})` : ''}`);
+        sendUpstreamError(upstream, res, parsed);
+      }
+    } catch (error) {
+      if (controller.signal.aborted) {
+        res.destroy();
+        return;
+      }
+      // The error name and system code, not the message: fetch puts a refused header value into it.
+      report(`${path}: request to CCode failed (${[error?.name, error?.cause?.code ?? error?.code].filter(Boolean).join(' ')})`);
+      if (res.headersSent) {
         res.destroy();
         return;
       }
@@ -481,7 +467,8 @@ export async function startProxy({ keys, proxyKey, port = 8467, fetcher = fetch,
 
   const server = http.createServer((req, res) => {
     res.anthropic = req.url?.startsWith('/v1/messages');
-    handle(req, res).catch(() => {
+    handle(req, res).catch((error) => {
+      report(`${req.method} ${req.url}: internal error: ${error?.stack ?? error}`);
       if (res.headersSent || res.destroyed) {
         res.destroy();
         return;

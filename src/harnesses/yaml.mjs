@@ -92,8 +92,12 @@ function findHeader(lines, key) {
 function scanSection(lines, header, spec, block) {
   const section = { indent: null, last: null, lines: [] };
   for (const line of lines.slice(header.index + 1)) {
-    if (isQuiet(line)) continue;
     const lead = /^[ \t]*/.exec(line.text)[0];
+    if (isQuiet(line)) {
+      // A "#" line indented deeper than the entries can be the end of a block scalar, so the section reaches at least that far.
+      if (section.indent !== null && lead.length > section.indent.length && line.text.length > lead.length) section.last = line;
+      continue;
+    }
     if (lead.includes('\t')) throw unsafeShape(`the "${spec.key}:" section is indented with tabs`);
     const item = /^ *-(?:[ \t]|$)/.test(line.text);
     if (lead.length === 0 && !(spec.list && item)) {

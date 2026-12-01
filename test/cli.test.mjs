@@ -21,7 +21,8 @@ async function tempConfig(t) {
 function run(args, { config, input = '', env = {}, entry = cli } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [entry, ...args], {
-      env: { ...process.env, XDG_CONFIG_HOME: config, ...env },
+      // HOME too: without --port the CLI reads the background proxy's saved port, which must not come from this machine.
+      env: { ...process.env, XDG_CONFIG_HOME: config, ...(config && { HOME: config, USERPROFILE: config }), ...env },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -77,6 +78,12 @@ test('arbitrary labels persist and keys with whitespace are rejected', async (t)
   assert.match(bad.stderr, /whitespace/);
   assert.ok(!bad.stdout.includes('sk bad key'));
   assert.ok(!bad.stderr.includes('sk bad key'));
+  assert.ok(!Object.hasOwn((await readState(config)).keys, 'bad'));
+
+  // A zero-width space copied along from a web page cannot travel in an HTTP header.
+  const invisible = await run(['keys', 'add', 'bad', '--stdin'], { config, input: 'sk-cli-test-00000000\u200b\n' });
+  assert.notEqual(invisible.code, 0);
+  assert.match(invisible.stderr, /non-ASCII/);
   assert.ok(!Object.hasOwn((await readState(config)).keys, 'bad'));
 });
 
@@ -255,6 +262,12 @@ export async function discoverModels(keys) {
   };
 }
 export async function checkKey() {
+  throw new Error('unused');
+}
+export function isRejection() {
+  throw new Error('unused');
+}
+export function describeFailure() {
   throw new Error('unused');
 }
 export async function startProxy() {
@@ -570,6 +583,28 @@ test('harness add registers the proxy with the discovered models and the local k
   const defaults = await box.run(['harness', 'add', 'alpha'], { config, env: modelsEnv });
   assert.equal(defaults.code, 0, defaults.stderr);
   assert.equal((await box.calls()).at(-1).options.baseUrl, 'http://127.0.0.1:8467/v1');
+});
+
+test('without --port, commands follow the port saved for the background proxy', async (t) => {
+  const config = await tempConfig(t);
+  const box = await sandbox(t);
+  await storeKey(box, config);
+  const saved = { FAKE_STATUS: JSON.stringify({ enabled: true, running: true, port: 9000 }) };
+
+  const added = await box.run(['harness', 'add', 'alpha'], { config, env: { ...modelsEnv, ...saved } });
+  assert.equal(added.code, 0, added.stderr);
+  assert.equal((await box.calls()).at(-1).options.baseUrl, 'http://127.0.0.1:9000/v1');
+
+  const shown = await box.run(['connection'], { config, env: saved });
+  assert.match(shown.stdout, /Chat Completions base URL: http:\/\/127\.0\.0\.1:9000\/v1\n/);
+  assert.match(shown.stdout, /Anthropic Messages base URL: http:\/\/127\.0\.0\.1:9000\n/);
+
+  // Re-enabling keeps the port; the proxy is not answering here, which is not what this checks.
+  await box.run(['autostart', 'enable'], { config, env: { ...(await fastClock(t)), ...saved } });
+  assert.deepEqual((await box.calls()).at(-1), { call: 'enable', options: { port: 9000 } });
+
+  const explicit = await box.run(['connection', '--port', '9123'], { config, env: saved });
+  assert.match(explicit.stdout, /http:\/\/127\.0\.0\.1:9123\/v1/);
 });
 
 test('harness add keeps going after one assistant fails and exits 1', async (t) => {

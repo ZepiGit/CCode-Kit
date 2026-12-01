@@ -449,17 +449,15 @@ prompt('secret keeps multi-byte characters that arrive split across reads', asyn
   assert.equal(await answer, 'a€b');
 });
 
-prompt('secret: Ctrl-U clears the line, an empty entry is refused, Ctrl-C aborts', async () => {
+prompt('secret: Ctrl-U clears the line, an empty entry comes back empty, Ctrl-C aborts', async () => {
   const term = terminal();
   const cleared = term.prompter.secret('Key: ');
   await term.press('wrong', '\x15', 'right', ENTER);
   assert.equal(await cleared, 'right');
 
-  const empty = settle(term.prompter.secret('Key: '));
+  const empty = term.prompter.secret('Key: ');
   await term.press('   ', ENTER);
-  const emptyResult = await empty;
-  assert.equal(emptyResult.error.message, 'API key is empty.');
-  assert.equal(emptyResult.error.exitCode, 1);
+  assert.equal(await empty, '', 'the caller decides what an empty entry means');
 
   const aborted = settle(term.prompter.secret('Key: '));
   await term.press('half', CTRL_C);
@@ -467,8 +465,8 @@ prompt('secret: Ctrl-U clears the line, an empty entry is refused, Ctrl-C aborts
   assert.equal(abortedResult.error.message, 'Aborted.');
   assert.equal(abortedResult.error.exitCode, 130);
   assert.doesNotMatch(term.written(), /wrong|right|half/);
-  // One session for the first entry and the failed one, a new one for the last.
-  assert.deepEqual(term.rawModes, [true, false, true, false]);
+  // One session for all three entries; only the abort gives the terminal back.
+  assert.deepEqual(term.rawModes, [true, false]);
 });
 
 prompt('secret works when only the output is not a terminal, and rejects on closed input', async () => {

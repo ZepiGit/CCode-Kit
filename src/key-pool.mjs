@@ -72,24 +72,25 @@ function limitsReset(data, at) {
   return until;
 }
 
-// Consume one body once. Overflow is bounded and cancelled without waiting on the stream,
-// so a body that never closes cannot hold the request.
-async function readBounded(response) {
+// Consume one body once, up to `limit` bytes. Overflow is cancelled without waiting on the stream,
+// so a body that never closes cannot hold the request. `failed` says the body broke off while it was read.
+export async function readBounded(response, limit = MAX_ERROR_BODY) {
   const stream = response.body;
-  if (!stream) return { raw: null, json: null, truncated: false };
+  if (!stream) return { raw: null, json: null, truncated: false, failed: false };
   const reader = stream.getReader();
   const chunks = [];
   let size = 0;
   let truncated = false;
+  let failed = false;
   try {
-    while (size <= MAX_ERROR_BODY) {
+    while (size <= limit) {
       const { done, value } = await reader.read();
       if (done) break;
-      const remaining = MAX_ERROR_BODY - size;
+      const remaining = limit - size;
       if (value.byteLength > remaining) {
         if (remaining > 0) {
           chunks.push(value.subarray(0, remaining));
-          size = MAX_ERROR_BODY;
+          size = limit;
         }
         truncated = true;
         try {
@@ -101,6 +102,7 @@ async function readBounded(response) {
       size += value.byteLength;
     }
   } catch {
+    failed = true;
     try {
       void reader.cancel().catch(() => {});
     } catch {}
@@ -117,7 +119,7 @@ async function readBounded(response) {
       json = JSON.parse(new TextDecoder().decode(raw));
     } catch {}
   }
-  return { raw: size ? raw : null, json, truncated };
+  return { raw: size ? raw : null, json, truncated, failed };
 }
 
 function terminal(response, raw) {
@@ -160,11 +162,13 @@ function waitFor(promise, signal) {
   });
 }
 
-export function createKeyPool({ keys, request, now = Date.now }) {
+// `onRejected(key)` is called when CCode answers a request with 401 for that key.
+export function createKeyPool({ keys, request, now = Date.now, onRejected }) {
   const cooldowns = new Map();
   const checks = new Map();
   const classifications = new Map();
   const localErrors = new WeakSet();
+  const errors = new WeakMap();
 
   const activeUntil = (key, at) => {
     const cooldown = cooldowns.get(key);
@@ -263,6 +267,8 @@ export function createKeyPool({ keys, request, now = Date.now }) {
   async function complete(body, options = {}) {
     const { signal, allowedKeys, path = '/chat/completions' } = options;
     const usable = allowedKeys ? keys.filter((key) => allowedKeys.has(key)) : keys;
+    const rejected = new Set();
+    let rejection;
 
     for (const key of usable) {
       if (signal?.aborted) throw signal.reason;
@@ -284,6 +290,14 @@ export function createKeyPool({ keys, request, now = Date.now }) {
 
       const { raw, json } = await readBounded(response);
       const answer = terminal(response, raw);
+      errors.set(answer, json);
+      // A key CCode no longer accepts, such as an expired one, must not block the keys after it.
+      if (response.status === 401) {
+        rejected.add(key);
+        rejection = answer;
+        onRejected?.(key);
+        continue;
+      }
       if (path.startsWith('/messages') && response.status !== 429) return answer;
       let limits;
       if (!isQuotaError(response.status, json)) {
@@ -304,8 +318,16 @@ export function createKeyPool({ keys, request, now = Date.now }) {
       if (until > at) cool(key, until, at);
     }
 
-    return unavailable(usable, now());
+    // Keys that are only out of credits decide the answer, so the client learns how long to wait;
+    // the rejection is returned when no other key is left.
+    const others = usable.filter((key) => !rejected.has(key));
+    return rejection && others.length === 0 ? rejection : unavailable(others, now());
   }
 
-  return { complete, isLocalError: (response) => localErrors.has(response) };
+  return {
+    complete,
+    isLocalError: (response) => localErrors.has(response),
+    // The parsed body of an error answer that complete() returned, so callers need not read it again.
+    errorOf: (response) => errors.get(response),
+  };
 }

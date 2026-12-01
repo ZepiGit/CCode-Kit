@@ -149,8 +149,7 @@ async function linuxFixture(t, { env = {}, respond, nodePath = '/usr/bin/node', 
   const vfs = virtualFs(await tempDir(t));
   const run = fakeRun(respond);
   const autostart = createAutostart({ platform: 'linux', home: '/home/tester', env, nodePath, cliPath, run, fs: vfs.fs });
-  const unitPath = `${env.XDG_CONFIG_HOME ?? '/home/tester/.config'}/systemd/user/${UNIT}`;
-  return { autostart, run, vfs, unitPath };
+  return { autostart, run, vfs, unitPath: `/home/tester/.config/systemd/user/${UNIT}` };
 }
 
 test('linux: enable writes a user unit that retries every 30 s without limit except after exit 78, and starts it', async (t) => {
@@ -168,10 +167,30 @@ test('linux: enable writes a user unit that retries every 30 s without limit exc
   assert.equal(unit.Unit.StartLimitBurst, undefined);
 
   assert.deepEqual(run.calls, [
+    'systemctl --user show-environment',
     'systemctl --user daemon-reload',
     `systemctl --user enable ${UNIT}`,
     `systemctl --user restart ${UNIT}`,
   ]);
+});
+
+test('linux: the unit goes where systemd looks, not where this shell\'s XDG_CONFIG_HOME points', async (t) => {
+  for (const [shown, expected] of [
+    ['HOME=/home/tester\nXDG_CONFIG_HOME=/srv/cfg\nLANG=C\n', `/srv/cfg/systemd/user/${UNIT}`],
+    ["XDG_CONFIG_HOME=$'/srv/My Config \\'n\\' Co'\n", `/srv/My Config 'n' Co/systemd/user/${UNIT}`],
+    ['HOME=/home/tester\n', `/home/tester/.config/systemd/user/${UNIT}`],
+  ]) {
+    const { autostart, vfs } = await linuxFixture(t, {
+      env: { XDG_CONFIG_HOME: '/tmp/only-in-this-shell' },
+      respond: (command) => (command.endsWith('show-environment') ? { stdout: shown } : undefined),
+    });
+    await autostart.enable({ port: 9001 });
+    assert.equal(await vfs.exists(expected), true, expected);
+    assert.equal(await vfs.exists(`/tmp/only-in-this-shell/systemd/user/${UNIT}`), false);
+    assert.equal((await autostart.status()).port, 9001);
+    await autostart.disable();
+    assert.equal(await vfs.exists(expected), false);
+  }
 });
 
 test('linux: unit quoting survives spaces, ampersands, %, $ and backslashes; XDG_CONFIG_HOME carries over', async (t) => {
@@ -184,7 +203,6 @@ test('linux: unit quoting survives spaces, ampersands, %, $ and backslashes; XDG
   });
   await autostart.enable({ port: 8467 });
 
-  assert.equal(unitPath, `/srv/My Config & Co/systemd/user/${UNIT}`);
   const unit = parseIni(await vfs.read(unitPath, 'utf8'));
   assert.equal(
     unit.Service.ExecStart,
@@ -265,7 +283,7 @@ test('linux: disable stops and removes the unit, and is fine when nothing is ins
       command.includes('disable --now') ? { code: 1, stderr: `Failed to disable unit: Unit file ${UNIT} does not exist.\n` } : undefined,
   });
   await missing.autostart.disable();
-  assert.deepEqual(missing.run.calls, [`systemctl --user disable --now ${UNIT}`]);
+  assert.deepEqual(missing.run.calls, ['systemctl --user show-environment', `systemctl --user disable --now ${UNIT}`]);
 });
 
 test('linux: a failed disable keeps the unit so it can be retried', async (t) => {
@@ -280,18 +298,17 @@ test('linux: a failed disable keeps the unit so it can be retried', async (t) =>
   assert.equal(await vfs.exists(unitPath), true);
 });
 
-test('linux: restart needs an enabled unit', async (t) => {
-  let enabled = false;
+test('linux: stop and restart are one systemctl call each and name a failing one', async (t) => {
+  let failing = false;
   const { autostart, run } = await linuxFixture(t, {
-    respond: (command) => (command.endsWith(`is-enabled ${UNIT}`) ? { code: enabled ? 0 : 1, stdout: enabled ? 'enabled\n' : 'disabled\n' } : undefined),
+    respond: (command) => (failing && command.endsWith(`restart ${UNIT}`) ? { code: 5, stderr: `Failed to restart ${UNIT}: Unit ${UNIT} not found.\n` } : undefined),
   });
-  await assert.rejects(autostart.restart(), /autostart is off/);
-  assert.ok(!run.calls.some((call) => call.includes(' restart ')));
-
-  enabled = true;
-  run.calls.length = 0;
+  await autostart.stop();
   await autostart.restart();
-  assert.equal(run.calls.at(-1), `systemctl --user restart ${UNIT}`);
+  assert.deepEqual(run.calls, [`systemctl --user stop ${UNIT}`, `systemctl --user restart ${UNIT}`]);
+
+  failing = true;
+  await assert.rejects(autostart.restart(), /systemctl --user restart ccode-kit\.service.*not found/);
 });
 
 test('linux: stop keeps the enabled unit and restart starts a stopped proxy', async (t) => {
@@ -304,7 +321,6 @@ test('linux: stop keeps the enabled unit and restart starts a stopped proxy', as
     if (command.includes(' restart ')) running = true;
     if (command.includes(' stop ')) running = false;
   } });
-  await assert.rejects(autostart.stop(), /autostart is off/);
   await autostart.enable({ port: 9001 });
   const definition = await vfs.read(unitPath, 'utf8');
   run.calls.length = 0;
@@ -399,8 +415,8 @@ test('macos: enable writes a LaunchAgent that restarts only after failures every
 
   const plist = parsePlist(await vfs.read(MAC_PLIST, 'utf8'));
   assert.equal(plist.Label, LABEL);
-  const [shell, flag, script, ...proxy] = plist.ProgramArguments;
-  assert.deepEqual([shell, flag, typeof script], ['/bin/sh', '-c', 'string']);
+  const [shell, flag, script, log, ...proxy] = plist.ProgramArguments;
+  assert.deepEqual([shell, flag, typeof script, log], ['/bin/sh', '-c', 'string', MAC_LOG]);
   assert.deepEqual(proxy, ['/usr/local/bin/node', '/Users/tester/R&D <beta>/ccode-kit/src/cli.mjs', 'start', '--port', '9001'], 'paths are positional parameters');
   assert.equal(plist.RunAtLoad, true);
   assert.deepEqual(plist.KeepAlive, { SuccessfulExit: false });
@@ -441,6 +457,17 @@ test('macos: the wrapper turns exit 78 into a clean exit and passes every other 
     assert.equal(result.status, expected, `proxy exit ${proxyExit}: ${result.stderr}`);
   }
   assert.deepEqual((await readFile(record, 'utf8')).trimEnd().split('\n'), [cliPath, 'start', '--port', '9001']);
+
+  // The log path is the wrapper's "$0": a log past 1 MiB is started over before the proxy runs, a smaller one is kept.
+  const log = path.join(dir, 'proxy & log.txt');
+  const [flag, script, , ...proxy] = args;
+  const env = { ...process.env, STUB_EXIT: '0', STUB_RECORD: record };
+  await writeFile(log, 'x'.repeat(1024 * 1024));
+  assert.equal(spawnSync(shell, [flag, script, log, ...proxy], { env }).status, 0);
+  assert.equal((await stat(log)).size, 1024 * 1024);
+  await writeFile(log, 'x'.repeat(1024 * 1024 + 1));
+  assert.equal(spawnSync(shell, [flag, script, log, ...proxy], { env }).status, 0);
+  assert.equal((await stat(log)).size, 0);
 });
 
 test('macos: XDG_CONFIG_HOME carries over to the background proxy', async (t) => {
@@ -524,10 +551,9 @@ test('macos: disable unloads and removes the agent, and is fine when nothing is 
   assert.equal(await vfs.exists(MAC_PLIST), false);
 });
 
-test('macos: restart needs an installed agent; it kicks a loaded one and reloads an unloaded one', async (t) => {
+test('macos: restart kicks a loaded agent and reloads an unloaded one', async (t) => {
   const sim = launchdSimulator();
   const { autostart, run } = await macFixture(t, { sim });
-  await assert.rejects(autostart.restart(), /autostart is off/);
 
   await autostart.enable({ port: 8467 });
   run.calls.length = 0;
@@ -549,7 +575,6 @@ test('macos: restart needs an installed agent; it kicks a loaded one and reloads
 
 test('macos: stop unloads without removing the plist and restart bootstraps it again', async (t) => {
   const { autostart, run, vfs, sim } = await macFixture(t);
-  await assert.rejects(autostart.stop(), /autostart is off/);
   await autostart.enable({ port: 9001 });
   const definition = await vfs.read(MAC_PLIST, 'utf8');
   run.calls.length = 0;
@@ -682,12 +707,23 @@ async function readLauncher(vfs, stateDir = WIN_STATE) {
 }
 
 // Runs the launcher under stand-ins for Windows Script Host; each proxy run exits with the next code (0 once the list is used up).
-function runLauncher(source, { exitCodes }) {
+// `logSizes` holds the log's size before each run (no log once the list is used up); `deleted` lists what the launcher removed.
+function runLauncher(source, { exitCodes, logSizes = [], lockedLog = false }) {
   const runs = [];
   const sleeps = [];
+  const deleted = [];
   let quit;
   const sandbox = {
     ActiveXObject: function (name) {
+      if (name === 'Scripting.FileSystemObject') {
+        this.FileExists = () => logSizes[runs.length] !== undefined;
+        this.GetFile = () => ({ Size: logSizes[runs.length] });
+        this.DeleteFile = (file) => {
+          if (lockedLog) throw new Error('Permission denied');
+          deleted.push({ file, beforeRun: runs.length });
+        };
+        return;
+      }
       assert.equal(name, 'WScript.Shell');
       this.Run = (command, style, wait) => {
         runs.push({ command, style, wait });
@@ -704,7 +740,7 @@ function runLauncher(source, { exitCodes }) {
     },
   };
   vm.runInNewContext(source, sandbox);
-  return { runs, sleeps, quit };
+  return { runs, sleeps, quit, deleted };
 }
 
 test('windows: enable registers a per-user logon task from a BOM-prefixed UTF-16 XML and starts it', async (t) => {
@@ -804,6 +840,21 @@ test('windows: the launcher restarts a failing proxy every 30 s without a limit 
   for (const status of [1, 2, 77, 79, 255, 9009, -1073741819]) {
     assert.equal(runLauncher(source, { exitCodes: [status, 0] }).runs.length, 2, `exit ${status} is retried`);
   }
+});
+
+test('windows: the launcher starts a log over once it is past 1 MiB, before a run, and survives a log it cannot delete', async (t) => {
+  const { autostart, vfs } = await winFixture(t);
+  await autostart.enable({ port: 8467 });
+  const source = await readLauncher(vfs);
+  const log = `${WIN_STATE}\\proxy.log`;
+
+  const grown = runLauncher(source, { exitCodes: [7, 7, 0], logSizes: [1024 * 1024, 1024 * 1024 + 1, 10] });
+  assert.deepEqual(grown.deleted, [{ file: log, beforeRun: 1 }]);
+  assert.equal(grown.runs.length, 3);
+
+  const locked = runLauncher(source, { exitCodes: [7, 0], logSizes: [5_000_000, 5_000_000], lockedLog: true });
+  assert.equal(locked.runs.length, 2);
+  assert.equal(locked.quit, 0);
 });
 
 test('windows: the launcher sticks to syntax Windows Script Host understands', async (t) => {
@@ -1006,9 +1057,8 @@ test('windows: a failing delete is reported and keeps the launcher', async (t) =
   assert.equal(await vfs.exists(`${WIN_STATE}\\proxy-launcher.js`), true);
 });
 
-test('windows: restart needs a registered task and ends the old run before starting a new one', async (t) => {
+test('windows: restart ends the old run before starting a new one', async (t) => {
   const { autostart, run } = await winFixture(t);
-  await assert.rejects(autostart.restart(), /autostart is off/);
 
   await autostart.enable({ port: 8467 });
   run.calls.length = 0;
@@ -1020,7 +1070,6 @@ test('windows: restart needs a registered task and ends the old run before start
 
 test('windows: stop verifies termination and leaves the task and launcher for restart', async (t) => {
   const { autostart, run, vfs, sim } = await winFixture(t);
-  await assert.rejects(autostart.stop(), /autostart is off/);
   await autostart.enable({ port: 9001 });
   const definition = await readLauncher(vfs);
   const task = sim.state.task;

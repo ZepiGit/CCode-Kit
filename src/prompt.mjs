@@ -58,10 +58,7 @@ function secretView(output, question) {
       else if (name === 'clear') value = '';
       else if (name === 'interrupt') return { error: aborted() };
       else if (name === 'eof') return { error: inputClosed() };
-      else if (name === 'enter') {
-        const answer = value.trim();
-        return answer ? { value: answer } : { error: promptError('API key is empty.', 1) };
-      }
+      else if (name === 'enter') return { value: value.trim() };
     },
     leave: () => output.write('\n'),
   };
